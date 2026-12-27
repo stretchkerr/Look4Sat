@@ -1,0 +1,564 @@
+# Builds a test copy of Look4Sat with a two-station pass filter.
+# The patch is applied only inside the build. The source files in this repository are not changed.
+name: two-station-apk
+
+on:
+  push:
+    paths:
+      - .github/workflows/two-station-apk.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get Look4Sat v4.4.9
+        uses: actions/checkout@v7
+        with:
+          ref: a471379f07eee32febc24b6824f1de304b26222a
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # Keeps the same debug key between runs, so a newer build installs over an older one
+      - name: Restore debug key
+        uses: actions/cache@v6
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore
+
+      - name: Add shared pass calculation
+        run: |
+          cat > /tmp/part1.patch <<'PATCH_END'
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SatelliteRepo.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SatelliteRepo.kt
+          index 8dbc4c9..aa5f63c 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SatelliteRepo.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SatelliteRepo.kt
+          @@ -22,9 +22,11 @@ import com.rtbishop.look4sat.core.domain.predict.GeoPos
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalObject
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPass
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
+          +import com.rtbishop.look4sat.core.domain.predict.findMutualWindow
+           import com.rtbishop.look4sat.core.domain.repository.ISatelliteRepo
+           import com.rtbishop.look4sat.core.domain.repository.ISettingsRepo
+           import com.rtbishop.look4sat.core.domain.source.ILocalSource
+          +import com.rtbishop.look4sat.core.domain.utility.qthToPosition
+           import com.rtbishop.look4sat.core.domain.utility.round
+           import com.rtbishop.look4sat.core.domain.utility.toDegrees
+           import kotlinx.coroutines.CoroutineDispatcher
+          @@ -140,6 +142,7 @@ class SatelliteRepo(
+                   withContext(dispatcher) {
+                       val idsWithModes = localStorage.getIdsWithModes(modes)
+                       val stationPos = settingsRepo.stationPosition.value
+          +            val otherPos = qthToPosition(settingsRepo.passesSettings.value.otherStationQth)
+                       val filteredSatellites = if (idsWithModes.isEmpty()) {
+                           currentSatellites
+                       } else {
+          @@ -148,7 +151,10 @@ class SatelliteRepo(
+                       // Compute passes for each satellite in parallel
+                       val passLists = coroutineScope {
+                           filteredSatellites.map { satellite ->
+          -                    async { satellite.getPasses(stationPos, normalizedTime, hoursAhead) }
+          +                    async {
+          +                        val passes = satellite.getPasses(stationPos, normalizedTime, hoursAhead)
+          +                        if (otherPos == null) passes else passes.keepMutual(stationPos, otherPos, normalizedTime)
+          +                    }
+                           }.awaitAll()
+                       }
+                       // Flatten and filter in a single pass
+          @@ -173,6 +179,20 @@ class SatelliteRepo(
+                   _isCalculating.value = false
+               }
+           
+          +    /** Keeps the passes that [other] can see too. AOS/LOS stay those of [home], as Radar relies on them. */
+          +    private fun List<OrbitalPass>.keepMutual(home: GeoPos, other: GeoPos, time: Long): List<OrbitalPass> =
+          +        mapNotNull { pass ->
+          +            if (pass.isDeepSpace) {
+          +                // DeepSpace passes have no real AOS/LOS, so only the current moment is checked
+          +                pass.takeIf {
+          +                    it.orbitalObject.getElevation(home, time) > 0.0 && it.orbitalObject.getElevation(other, time) > 0.0
+          +                }
+          +            } else {
+          +                pass.orbitalObject.findMutualWindow(home, other, pass.aosTime, pass.losTime)
+          +                    ?.let { pass.copy(mutualWindow = it) }
+          +            }
+          +        }
+          +
+               private fun isAosInRange(
+                   aosTime: Long,
+                   aosStartMinute: Int,
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
+          index 2401ec2..7541e6b 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
+          @@ -62,6 +62,7 @@ class SettingsRepo(
+               private val keyFilterAosStartMinute = "filterAosStartMinute"
+               private val keyFilterAosEndMinute = "filterAosEndMinute"
+               private val keyFilterAosInvert = "filterAosInvert"
+          +    private val keyFilterOtherStationQth = "filterOtherStationQth"
+               private val keyNumberOfRadios = "numberOfRadios"
+               private val keyNumberOfSatellites = "numberOfSatellites"
+               private val keyRotatorAddress = "rotatorAddress"
+          @@ -157,6 +158,7 @@ class SettingsRepo(
+                   putInt(keyFilterAosStartMinute, settings.aosStartMinute)
+                   putInt(keyFilterAosEndMinute, settings.aosEndMinute)
+                   putBoolean(keyFilterAosInvert, settings.invertAosTimeWindow)
+          +        putString(keyFilterOtherStationQth, settings.otherStationQth)
+                   _passesSettings.value = settings
+               }
+           
+          @@ -167,13 +169,15 @@ class SettingsRepo(
+                   val aosStartMinute = preferences.getInt(keyFilterAosStartMinute, 0).coerceIn(0, 23 * 60 + 59)
+                   val aosEndMinute = preferences.getInt(keyFilterAosEndMinute, 23 * 60 + 59).coerceIn(0, 23 * 60 + 59)
+                   val invertAosTimeWindow = preferences.getBoolean(keyFilterAosInvert, false)
+          +        val otherStationQth = preferences.getString(keyFilterOtherStationQth, null) ?: ""
+                   return PassesSettings(
+                       showDeepSpace,
+                       hoursAhead,
+                       minElevation,
+                       aosStartMinute,
+                       aosEndMinute,
+          -            invertAosTimeWindow
+          +            invertAosTimeWindow,
+          +            otherStationQth
+                   )
+               }
+               //endregion
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
+          index c3a0401..b472fb0 100644
+          --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
+          @@ -29,7 +29,9 @@ data class PassesSettings(
+               val minElevation: Double,
+               val aosStartMinute: Int = 0,
+               val aosEndMinute: Int = 23 * 60 + 59,
+          -    val invertAosTimeWindow: Boolean = false
+          +    val invertAosTimeWindow: Boolean = false,
+          +    /** QTH locator of a second station. When set, only passes visible to both stations are listed. */
+          +    val otherStationQth: String = ""
+           )
+           
+           data class RCSettings(
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MutualWindow.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MutualWindow.kt
+          new file mode 100644
+          index 0000000..86bce78
+          --- /dev/null
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MutualWindow.kt
+          @@ -0,0 +1,67 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain.predict
+          +
+          +/**
+          + * The part of a pass during which the satellite is above the horizon for both stations.
+          + * Elevations are the highest values, in degrees, that each station sees within the window.
+          + */
+          +data class MutualWindow(
+          +    val startTime: Long,
+          +    val endTime: Long,
+          +    val homeElevation: Double,
+          +    val otherElevation: Double
+          +)
+          +
+          +private const val MUTUAL_STEP_MILLIS = 2_000L
+          +
+          +/**
+          + * Finds when [other] can also see this satellite during a pass over [home] lasting from [aos] to [los].
+          + * Returns null if the satellite never rises for [other] in that time. A low orbit is above the
+          + * horizon of a station once per pass, so a single window is enough. Overlaps shorter than the
+          + * step can be missed, they are too short for a contact.
+          + */
+          +fun OrbitalObject.findMutualWindow(home: GeoPos, other: GeoPos, aos: Long, los: Long): MutualWindow? {
+          +    val isVisible = { time: Long -> getElevation(other, time) > 0.0 }
+          +    var time = aos
+          +    while (time < los && !isVisible(time)) time += MUTUAL_STEP_MILLIS
+          +    if (time >= los) return null
+          +    val start = if (time == aos) aos else findCrossing(time - MUTUAL_STEP_MILLIS, time, isVisible)
+          +    var homeMax = 0.0
+          +    var otherMax = 0.0
+          +    while (time < los && isVisible(time)) {
+          +        otherMax = maxOf(otherMax, getElevation(other, time))
+          +        homeMax = maxOf(homeMax, getElevation(home, time))
+          +        time += MUTUAL_STEP_MILLIS
+          +    }
+          +    // The last step may overshoot the end of the home pass
+          +    val last = minOf(time, los)
+          +    val end = if (isVisible(last)) last else findCrossing(time - MUTUAL_STEP_MILLIS, last) { !isVisible(it) }
+          +    return MutualWindow(start, end, homeMax * RAD2DEG, otherMax * RAD2DEG)
+          +}
+          +
+          +/** Bisects to the first second in [from]..[to] at which [condition] holds, given that it holds at [to]. */
+          +private inline fun findCrossing(from: Long, to: Long, condition: (Long) -> Boolean): Long {
+          +    var low = from
+          +    var high = to
+          +    while (high - low > 1000L) {
+          +        val middle = (low + high) / 2
+          +        if (condition(middle)) high = middle else low = middle
+          +    }
+          +    return high
+          +}
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/OrbitalPass.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/OrbitalPass.kt
+          index 739c9ed..07a5b95 100644
+          --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/OrbitalPass.kt
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/OrbitalPass.kt
+          @@ -26,7 +26,9 @@ data class OrbitalPass(
+               val maxElevation: Double = 75.0,
+               val orbitalObject: OrbitalObject,
+               val progress: Float = 0.0f,
+          -    val hasDecayed: Boolean = false
+          +    val hasDecayed: Boolean = false,
+          +    /** Set only when a second station is configured in the passes filter. */
+          +    val mutualWindow: MutualWindow? = null
+           ) {
+               val catNum: Int = orbitalObject.data.catnum
+               val name: String = if (hasDecayed) "${orbitalObject.data.name} (decayed?)" else orbitalObject.data.name
+          diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/predict/MutualWindowTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/predict/MutualWindowTest.kt
+          new file mode 100644
+          index 0000000..33b6044
+          --- /dev/null
+          +++ b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/predict/MutualWindowTest.kt
+          @@ -0,0 +1,66 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain.predict
+          +
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Assert.assertNotNull
+          +import org.junit.Assert.assertNull
+          +import org.junit.Test
+          +import java.time.Instant
+          +
+          +class MutualWindowTest {
+          +
+          +    private val melbourne = GeoPos(-37.8125, 144.9583)
+          +    private val blenheim = GeoPos(-41.5208, 173.9583)
+          +    private val london = GeoPos(51.5074, -0.1278)
+          +    private val so50 = OrbitalData(
+          +        name = "SO-50", epoch = 26361.12296149, meanmo = 14.83413778, eccn = 0.0064219, incl = 64.5519,
+          +        raan = 251.8856, argper = 226.4736, meanan = 133.1024, catnum = 27607, bstar = 0.0000489
+          +    ).getObject()
+          +
+          +    // A pass over Melbourne, and the overlap with Blenheim as computed by satellite.js 5.0.0
+          +    private val aos = "2026-12-28T12:12:07Z".toMillis()
+          +    private val los = "2026-12-28T12:21:35Z".toMillis()
+          +
+          +    @Test
+          +    fun `window matches an independent SGP4 implementation`() {
+          +        val window = so50.findMutualWindow(melbourne, blenheim, aos, los)
+          +
+          +        assertNotNull(window)
+          +        assertEquals(1798460033405.0, window!!.startTime.toDouble(), 1500.0)
+          +        assertEquals(1798460494852.0, window.endTime.toDouble(), 1500.0)
+          +        assertEquals(8.89, window.homeElevation, 0.5)
+          +        assertEquals(65.10, window.otherElevation, 0.5)
+          +    }
+          +
+          +    @Test
+          +    fun `window covers the whole pass when both stations share a location`() {
+          +        val window = so50.findMutualWindow(melbourne, melbourne, aos + 1000L, los - 1000L)
+          +
+          +        assertNotNull(window)
+          +        assertEquals(aos + 1000L, window!!.startTime)
+          +        assertEquals(los - 1000L, window.endTime)
+          +    }
+          +
+          +    @Test
+          +    fun `no window when the other station never sees the pass`() {
+          +        assertNull(so50.findMutualWindow(melbourne, london, aos, los))
+          +    }
+          +
+          +    private fun String.toMillis() = Instant.parse(this).toEpochMilli()
+          +}
+          diff --git a/core/presentation/src/main/res/values/strings.xml b/core/presentation/src/main/res/values/strings.xml
+          index 566edfc..189f0b5 100644
+          --- a/core/presentation/src/main/res/values/strings.xml
+          +++ b/core/presentation/src/main/res/values/strings.xml
+          @@ -40,6 +40,8 @@
+               <string name="pass_filter_aos_time">AOS window</string>
+               <string name="pass_filter_invert_time">Invert AOS window</string>
+               <string name="pass_filter_deep_space">DeepSpace (period >225min)</string>
+          +    <string name="pass_filter_other_station">Second station QTH locator (optional)</string>
+          +    <string name="pass_mutual_window">Both: %1$s - %2$s, max %3$d° / %4$d°</string>
+               <string name="pass_time_placeholder" translatable="false"> -- : -- : -- </string>
+               <string name="pass_modes_title">Select modes</string>
+               <string name="pass_satId" translatable="false">%05d</string>
+          PATCH_END
+          git apply --verbose /tmp/part1.patch
+
+      - name: Add screen changes
+        run: |
+          cat > /tmp/part2.patch <<'PATCH_END'
+          diff --git a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesDialog.kt b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesDialog.kt
+          index c774ff1..2a3ca05 100644
+          --- a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesDialog.kt
+          +++ b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesDialog.kt
+          @@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
+           import androidx.compose.material3.Checkbox
+           import androidx.compose.material3.Icon
+           import androidx.compose.material3.MaterialTheme
+          +import androidx.compose.material3.OutlinedTextField
+           import androidx.compose.material3.RangeSlider
+           import androidx.compose.material3.Slider
+           import androidx.compose.material3.Switch
+          @@ -63,6 +64,7 @@ import com.rtbishop.look4sat.core.presentation.ElevationHighColor
+           import com.rtbishop.look4sat.core.presentation.ElevationLowColor
+           import com.rtbishop.look4sat.core.presentation.elevationColor
+           import com.rtbishop.look4sat.core.domain.source.Sources
+          +import com.rtbishop.look4sat.core.domain.utility.qthToPosition
+           import kotlin.math.roundToInt
+           
+           private val hourSteps = listOf(1, 2, 4, 8, 12, 24, 48, 72, 96, 120, 144, 168, 192, 216, 240)
+          @@ -79,7 +81,8 @@ data class PassFilterParams(
+               val aosStartMinute: Int,
+               val aosEndMinute: Int,
+               val invertAosTimeWindow: Boolean,
+          -    val showDeepSpace: Boolean
+          +    val showDeepSpace: Boolean,
+          +    val otherStationQth: String
+           )
+           
+           @Preview
+          @@ -95,6 +98,7 @@ private fun PassesDialogPreview() {
+                       aosEndMinute = 23 * 60 + 59,
+                       invertAosTimeWindow = false,
+                       showDeepSpace = true,
+          +            otherStationQth = "RE68xl",
+                       cancel = {},
+                       accept = {}
+                   )
+          @@ -111,6 +115,7 @@ internal fun PassesFilterDialog(
+               aosEndMinute: Int,
+               invertAosTimeWindow: Boolean,
+               showDeepSpace: Boolean,
+          +    otherStationQth: String,
+               cancel: () -> Unit,
+               accept: (PassFilterParams) -> Unit
+           ) {
+          @@ -125,20 +130,25 @@ internal fun PassesFilterDialog(
+               }
+               var invertedAosRange by remember { mutableStateOf(invertAosTimeWindow) }
+               var deepSpaceEnabled by remember { mutableStateOf(showDeepSpace) }
+          -    val onAccept = {
+          -        accept(
+          -            PassFilterParams(
+          -                hours = hourSteps[hoursIndex.intValue],
+          -                elevation = elevationValueNew.doubleValue,
+          -                lowElevation = highlightRange.start.roundToInt().toDouble(),
+          -                highElevation = highlightRange.endInclusive.roundToInt().toDouble(),
+          -                aosStartMinute = slotToMinute(aosRangeValue.start),
+          -                aosEndMinute = slotToMinute(aosRangeValue.endInclusive),
+          -                invertAosTimeWindow = invertedAosRange,
+          -                showDeepSpace = deepSpaceEnabled
+          +    var otherQth by remember { mutableStateOf(otherStationQth) }
+          +    val isOtherQthValid = otherQth.isEmpty() || (otherQth.length == 6 && qthToPosition(otherQth) != null)
+          +    val onAccept: () -> Unit = {
+          +        if (isOtherQthValid) {
+          +            accept(
+          +                PassFilterParams(
+          +                    hours = hourSteps[hoursIndex.intValue],
+          +                    elevation = elevationValueNew.doubleValue,
+          +                    lowElevation = highlightRange.start.roundToInt().toDouble(),
+          +                    highElevation = highlightRange.endInclusive.roundToInt().toDouble(),
+          +                    aosStartMinute = slotToMinute(aosRangeValue.start),
+          +                    aosEndMinute = slotToMinute(aosRangeValue.endInclusive),
+          +                    invertAosTimeWindow = invertedAosRange,
+          +                    showDeepSpace = deepSpaceEnabled,
+          +                    otherStationQth = otherQth
+          +                )
+                       )
+          -        )
+          -        cancel()
+          +            cancel()
+          +        }
+               }
+               ConfirmDialog(title = stringResource(R.string.pass_filter_title), onCancel = cancel, onAccept = onAccept) {
+                   SliderRow(
+          @@ -179,6 +189,16 @@ internal fun PassesFilterDialog(
+                       checked = invertedAosRange,
+                       onCheckedChange = { invertedAosRange = it }
+                   )
+          +        OutlinedTextField(
+          +            value = otherQth,
+          +            onValueChange = { otherQth = it.trim() },
+          +            label = { Text(text = stringResource(R.string.pass_filter_other_station)) },
+          +            isError = !isOtherQthValid,
+          +            singleLine = true,
+          +            modifier = Modifier
+          +                .fillMaxWidth()
+          +                .padding(horizontal = LocalSpacing.current.large)
+          +        )
+                   Spacer(modifier = Modifier.height(0.dp))
+               }
+           }
+          diff --git a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesScreen.kt b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesScreen.kt
+          index 89c35c3..9d34c43 100644
+          --- a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesScreen.kt
+          +++ b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesScreen.kt
+          @@ -107,6 +107,7 @@ private fun PassesScreen(
+                       aosEndMinute = uiState.aosEndMinute,
+                       invertAosTimeWindow = uiState.invertAosTimeWindow,
+                       showDeepSpace = uiState.showDeepSpace,
+          +            otherStationQth = uiState.otherStationQth,
+                       cancel = { onAction(PassesAction.TogglePassesDialog) },
+                       accept = { params ->
+                           onAction(
+          @@ -118,7 +119,8 @@ private fun PassesScreen(
+                                   aosStartMinute = params.aosStartMinute,
+                                   aosEndMinute = params.aosEndMinute,
+                                   invertAosTimeWindow = params.invertAosTimeWindow,
+          -                        showDeepSpace = params.showDeepSpace
+          +                        showDeepSpace = params.showDeepSpace,
+          +                        otherStationQth = params.otherStationQth
+                               )
+                           )
+                       }
+          @@ -428,6 +430,19 @@ private fun PassItem(
+                               )
+                           }
+                       }
+          +            pass.mutualWindow?.let { window ->
+          +                Text(
+          +                    text = stringResource(
+          +                        R.string.pass_mutual_window,
+          +                        sdfTime.format(Date(window.startTime)),
+          +                        sdfTime.format(Date(window.endTime)),
+          +                        window.homeElevation.toInt(),
+          +                        window.otherElevation.toInt()
+          +                    ),
+          +                    fontSize = 15.sp,
+          +                    color = MaterialTheme.colorScheme.primary
+          +                )
+          +            }
+                   }
+                   HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.background)
+               }
+          diff --git a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesState.kt b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesState.kt
+          index 4e38e99..69fc5e1 100644
+          --- a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesState.kt
+          +++ b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesState.kt
+          @@ -34,6 +34,7 @@ data class PassesState(
+               val aosEndMinute: Int = 23 * 60 + 59,
+               val invertAosTimeWindow: Boolean = false,
+               val showDeepSpace: Boolean = true,
+          +    val otherStationQth: String = "",
+               val modes: List<String> = emptyList(),
+               val itemsList: List<OrbitalPass> = emptyList(),
+               val groupedPasses: Map<String, List<OrbitalPass>> = emptyMap(),
+          @@ -51,7 +52,8 @@ sealed interface PassesAction {
+                   val aosStartMinute: Int,
+                   val aosEndMinute: Int,
+                   val invertAosTimeWindow: Boolean,
+          -        val showDeepSpace: Boolean
+          +        val showDeepSpace: Boolean,
+          +        val otherStationQth: String
+               ) : PassesAction
+               data class FilterRadios(val modes: List<String>) : PassesAction
+               data object RefreshPasses : PassesAction
+          diff --git a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesViewModel.kt b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesViewModel.kt
+          index 6d283f7..afc761d 100644
+          --- a/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesViewModel.kt
+          +++ b/feature/passes/src/main/java/com/rtbishop/look4sat/feature/passes/PassesViewModel.kt
+          @@ -70,6 +70,7 @@ class PassesViewModel(
+                       aosEndMinute = settingsRepo.passesSettings.value.aosEndMinute,
+                       invertAosTimeWindow = settingsRepo.passesSettings.value.invertAosTimeWindow,
+                       showDeepSpace = settingsRepo.passesSettings.value.showDeepSpace,
+          +            otherStationQth = settingsRepo.passesSettings.value.otherStationQth,
+                       modes = settingsRepo.selectedSatModes.value,
+                       shouldSeeWhatsNew = settingsRepo.otherSettings.value.shouldSeeWhatsNew
+                   )
+          @@ -171,7 +172,8 @@ class PassesViewModel(
+                               aosStartMinute = action.aosStartMinute,
+                               aosEndMinute = action.aosEndMinute,
+                               invertAosTimeWindow = action.invertAosTimeWindow,
+          -                    showDeepSpace = action.showDeepSpace
+          +                    showDeepSpace = action.showDeepSpace,
+          +                    otherStationQth = action.otherStationQth
+                           )
+                       is PassesAction.FilterRadios -> setModesFilter(action.modes)
+                       PassesAction.RefreshPasses -> refreshPasses()
+          @@ -276,7 +278,8 @@ class PassesViewModel(
+                   aosStartMinute: Int,
+                   aosEndMinute: Int,
+                   invertAosTimeWindow: Boolean,
+          -        showDeepSpace: Boolean
+          +        showDeepSpace: Boolean,
+          +        otherStationQth: String
+               ) = viewModelScope.launch {
+                   settingsRepo.setPassesSettings(
+                       PassesSettings(
+          @@ -285,7 +288,8 @@ class PassesViewModel(
+                           minElevation,
+                           aosStartMinute,
+                           aosEndMinute,
+          -                invertAosTimeWindow
+          +                invertAosTimeWindow,
+          +                otherStationQth
+                       )
+                   )
+                   settingsRepo.updateOtherSettings { it.copy(lowElevation = lowElevation, highElevation = highElevation) }
+          @@ -298,7 +302,8 @@ class PassesViewModel(
+                           aosStartMinute = aosStartMinute,
+                           aosEndMinute = aosEndMinute,
+                           invertAosTimeWindow = invertAosTimeWindow,
+          -                showDeepSpace = showDeepSpace
+          +                showDeepSpace = showDeepSpace,
+          +                otherStationQth = otherStationQth
+                       )
+                   }
+                   val modes = settingsRepo.selectedSatModes.value
+          PATCH_END
+          git apply --verbose /tmp/part2.patch
+
+      - name: Build APK
+        run: |
+          ./gradlew assembleDebug
+          mv app/build/outputs/apk/debug/*.apk look4sat-two-station.apk
+
+      - name: Save APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: look4sat-two-station.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Run tests
+        run: ./gradlew :core:domain:test :core:data:testDebugUnitTest
