@@ -1112,7 +1112,7 @@ jobs:
            
            data class OtherSettings(
           diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
-          index b8edf7f5..4c4cf332 100644
+          index b8edf7f5..4f98a8a5 100644
           --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
           +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
           @@ -17,7 +17,19 @@
@@ -1123,7 +1123,7 @@ jobs:
           +import kotlinx.coroutines.flow.emptyFlow
           +
           +/** State of an output that can tell whether its messages arrive. */
-          +enum class ReporterStatus { Connecting, Connected, Sending, WriteFailed, ChannelNotFound, Disconnected }
+          +enum class ReporterStatus { Connecting, Connected, Sending, NoReply, WriteFailed, ChannelNotFound, Disconnected }
           +
            interface IReporter {
                fun reportRotation(format: String, azimuth: Double, elevation: Double)
@@ -1230,10 +1230,10 @@ jobs:
           cat > /tmp/part6.patch <<'PATCH_END'
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
           new file mode 100644
-          index 00000000..6442814f
+          index 00000000..0b6aa060
           --- /dev/null
           +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
-          @@ -0,0 +1,196 @@
+          @@ -0,0 +1,206 @@
           +/*
           + * Look4Sat. Amateur radio satellite tracker and pass predictor.
           + * Copyright (C) 2019-2026 Arty Bishop and contributors.
@@ -1287,6 +1287,7 @@ jobs:
           +    private var gatt: BluetoothGatt? = null
           +    private var characteristic: BluetoothGattCharacteristic? = null
           +    private var lastAttemptMs: Long? = null
+          +    private var writeStartedMs: Long? = null
           +    private var isClosed = false
           +
           +    private val _status = MutableStateFlow<ReporterStatus?>(null)
@@ -1298,6 +1299,10 @@ jobs:
           +            if (isClosed || _status.value == ReporterStatus.ChannelNotFound) return
           +            outbox.put(text.toByteArray())
           +            if (gatt == null) connect() else writeNext()
+          +            // Android may take many seconds to report a device that went out of range
+          +            writeStartedMs?.let {
+          +                if (SystemClock.elapsedRealtime() - it >= REPLY_TIMEOUT_MS) _status.value = ReporterStatus.NoReply
+          +            }
           +        }
           +    }
           +
@@ -1337,7 +1342,9 @@ jobs:
           +            Log.e(tag, "Write error: ${e.message}")
           +            false
           +        }
-          +        if (!isStarted) {
+          +        if (isStarted) {
+          +            writeStartedMs = SystemClock.elapsedRealtime()
+          +        } else {
           +            outbox.finish(false)
           +            _status.value = ReporterStatus.WriteFailed
           +        }
@@ -1369,6 +1376,7 @@ jobs:
           +        }
           +        gatt = null
           +        characteristic = null
+          +        writeStartedMs = null
           +        outbox.clear()
           +    }
           +
@@ -1412,6 +1420,7 @@ jobs:
           +        ) {
           +            handle(source) {
           +                val isSuccess = status == BluetoothGatt.GATT_SUCCESS
+          +                writeStartedMs = null
           +                outbox.finish(isSuccess)
           +                _status.value = if (isSuccess) ReporterStatus.Sending else ReporterStatus.WriteFailed
           +                writeNext()
@@ -1426,6 +1435,7 @@ jobs:
           +
           +    private companion object {
           +        const val RETRY_DELAY_MS = 5_000L
+          +        const val REPLY_TIMEOUT_MS = 3_000L
           +        const val WRITABLE = BluetoothGattCharacteristic.PROPERTY_WRITE or
           +            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
           +    }
@@ -1743,23 +1753,24 @@ jobs:
         run: |
           cat > /tmp/part8.patch <<'PATCH_END'
           diff --git a/core/presentation/src/main/res/values/strings.xml b/core/presentation/src/main/res/values/strings.xml
-          index 326069c0..bf38a825 100644
+          index 326069c0..c4cb3ccc 100644
           --- a/core/presentation/src/main/res/values/strings.xml
           +++ b/core/presentation/src/main/res/values/strings.xml
-          @@ -142,6 +142,12 @@
+          @@ -142,6 +142,13 @@
                <string name="radar_cue_vibrate">Alert: vibrate</string>
                <string name="radar_cue_beep">Alert: vibrate + beep</string>
                <string name="radar_cue_silent">Alert: off</string>
           +    <string name="radar_le_connecting">Bluetooth LE: connecting</string>
           +    <string name="radar_le_connected">Bluetooth LE: connected</string>
           +    <string name="radar_le_sending">Bluetooth LE: sending frequency</string>
+          +    <string name="radar_le_no_reply">Bluetooth LE: connected, but no reply</string>
           +    <string name="radar_le_write_failed">Bluetooth LE: connected, but the device refused the data</string>
           +    <string name="radar_le_not_found">Bluetooth LE: check the service and characteristic</string>
           +    <string name="radar_le_disconnected">Bluetooth LE: not connected, retrying</string>
                <string name="radar_doppler_tx_hint">Enter TX freq (MHz)</string>
                <string name="radar_doppler_rx_hint">Enter RX freq (MHz)</string>
                <string name="radar_doppler_offset_hint">Offset (kHz)</string>
-          @@ -272,6 +278,9 @@
+          @@ -272,6 +279,9 @@
                <string name="prefs_bt_frequency_switch">Enable frequency output</string>
                <string name="prefs_bt_frequency_device_hint">Device ID</string>
                <string name="prefs_bt_frequency_output_hint">Format</string>
@@ -1770,10 +1781,38 @@ jobs:
                <string name="prefs_net_perm_error">Check your network permission</string>
            
           diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
-          index 18a1f626..f9801f11 100644
+          index 18a1f626..5a29ebd0 100644
           --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
           +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
-          @@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          @@ -28,6 +28,7 @@ import androidx.compose.animation.core.animateFloat
+           import androidx.compose.animation.core.infiniteRepeatable
+           import androidx.compose.animation.core.rememberInfiniteTransition
+           import androidx.compose.animation.core.tween
+          +import androidx.compose.foundation.background
+           import androidx.compose.foundation.border
+           import androidx.compose.foundation.layout.Arrangement
+           import androidx.compose.foundation.layout.Box
+          @@ -39,8 +40,10 @@ import androidx.compose.foundation.layout.fillMaxSize
+           import androidx.compose.foundation.layout.fillMaxWidth
+           import androidx.compose.foundation.layout.navigationBars
+           import androidx.compose.foundation.layout.padding
+          +import androidx.compose.foundation.layout.size
+           import androidx.compose.foundation.pager.HorizontalPager
+           import androidx.compose.foundation.pager.rememberPagerState
+          +import androidx.compose.foundation.shape.CircleShape
+           import androidx.compose.material3.ElevatedCard
+           import androidx.compose.material3.MaterialTheme
+           import androidx.compose.material3.PrimaryTabRow
+          @@ -53,6 +56,8 @@ import androidx.compose.runtime.remember
+           import androidx.compose.runtime.rememberCoroutineScope
+           import androidx.compose.ui.Alignment
+           import androidx.compose.ui.Modifier
+          +import androidx.compose.ui.draw.clip
+          +import androidx.compose.ui.graphics.Color
+           import androidx.compose.ui.keepScreenOn
+           import androidx.compose.ui.platform.LocalContext
+           import androidx.compose.ui.res.stringResource
+          @@ -64,6 +69,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
            import androidx.lifecycle.viewmodel.compose.viewModel
            import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
            import com.rtbishop.look4sat.core.domain.repository.IContainerProvider
@@ -1781,7 +1820,7 @@ jobs:
            import com.rtbishop.look4sat.core.domain.utility.DopplerFrequencyCalculator
            import com.rtbishop.look4sat.core.domain.utility.toDegrees
            import com.rtbishop.look4sat.core.presentation.EmptyListCard
-          @@ -176,6 +177,7 @@ private fun RadarScreen(
+          @@ -176,6 +182,7 @@ private fun RadarScreen(
                        val now by timeNow.collectAsStateWithLifecycle()
                        ChannelCueCard(cue, uiState.transceivers.selectedUuid, now)
                    }
@@ -1789,7 +1828,7 @@ jobs:
                    if (isVertical) {
                        RadarCard(uiState, Modifier.weight(1f))
                        PagerCard(uiState, onAction, requestMicPermission, requestSaveImage, Modifier.weight(1f))
-          @@ -188,6 +190,25 @@ private fun RadarScreen(
+          @@ -188,6 +195,34 @@ private fun RadarScreen(
                }
            }
            
@@ -1799,16 +1838,25 @@ jobs:
           +        ReporterStatus.Connecting -> R.string.radar_le_connecting
           +        ReporterStatus.Connected -> R.string.radar_le_connected
           +        ReporterStatus.Sending -> R.string.radar_le_sending
+          +        ReporterStatus.NoReply -> R.string.radar_le_no_reply
           +        ReporterStatus.WriteFailed -> R.string.radar_le_write_failed
           +        ReporterStatus.ChannelNotFound -> R.string.radar_le_not_found
           +        ReporterStatus.Disconnected -> R.string.radar_le_disconnected
           +    }
+          +    val dotColor = when (status) {
+          +        ReporterStatus.Connected, ReporterStatus.Sending -> Color(0xFF4CAF50)
+          +        ReporterStatus.Connecting, ReporterStatus.NoReply -> Color(0xFFFFB000)
+          +        else -> Color(0xFFE57373)
+          +    }
           +    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-          +        Text(
-          +            text = stringResource(textId),
-          +            fontSize = 14.sp,
+          +        Row(
+          +            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          +            verticalAlignment = Alignment.CenterVertically,
           +            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-          +        )
+          +        ) {
+          +            Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
+          +            Text(text = stringResource(textId), fontSize = 14.sp)
+          +        }
           +    }
           +}
           +
