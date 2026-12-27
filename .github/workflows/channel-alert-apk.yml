@@ -1,4 +1,5 @@
-# Builds a test copy of Look4Sat with a two-station pass filter and a channel change alert.
+# Builds a test copy of Look4Sat with a two-station pass filter, a channel change alert and a
+# Bluetooth LE frequency output.
 # The patch is applied only inside the build. The source files in this repository are not changed.
 name: channel-alert-apk
 
@@ -1078,6 +1079,954 @@ jobs:
                            // avoid resetting a user-adjusted TX base on re-expand
           PATCH_END
           git apply --verbose /tmp/part4.patch
+
+      - name: Add Bluetooth LE settings model
+        run: |
+          cat > /tmp/part5.patch <<'PATCH_END'
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
+          index b472fb07..18079302 100644
+          --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
+          @@ -34,6 +34,13 @@ data class PassesSettings(
+               val otherStationQth: String = ""
+           )
+           
+          +/** Where to write on a Bluetooth LE device. The ids may be given in their short form. */
+          +data class BluetoothLeSettings(
+          +    val isEnabled: Boolean = false,
+          +    val service: String = "FFE1",
+          +    val characteristic: String = "FFE3"
+          +)
+          +
+           data class RCSettings(
+               val rotatorState: Boolean,
+               val rotatorAddress: String,
+          @@ -50,7 +57,8 @@ data class RCSettings(
+               val bluetoothRotatorAddress: String,
+               val bluetoothFrequencyState: Boolean,
+               val bluetoothFrequencyFormat: String,
+          -    val bluetoothFrequencyAddress: String
+          +    val bluetoothFrequencyAddress: String,
+          +    val bluetoothFrequencyLe: BluetoothLeSettings = BluetoothLeSettings()
+           )
+           
+           data class OtherSettings(
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
+          index b8edf7f5..4c4cf332 100644
+          --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
+          @@ -17,7 +17,19 @@
+            */
+           package com.rtbishop.look4sat.core.domain.repository
+           
+          +import kotlinx.coroutines.flow.Flow
+          +import kotlinx.coroutines.flow.emptyFlow
+          +
+          +/** State of an output that can tell whether its messages arrive. */
+          +enum class ReporterStatus { Connecting, Connected, Sending, WriteFailed, ChannelNotFound, Disconnected }
+          +
+           interface IReporter {
+               fun reportRotation(format: String, azimuth: Double, elevation: Double)
+               fun reportFrequency(format: String, frequency: Long)
+          +
+          +    /** Emits null while there is nothing to show. Outputs without delivery feedback emit nothing. */
+          +    val status: Flow<ReporterStatus?> get() = emptyFlow()
+          +
+          +    /** Releases a connection that would otherwise keep the device busy. */
+          +    fun close() = Unit
+           }
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/utility/BleUuid.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/utility/BleUuid.kt
+          new file mode 100644
+          index 00000000..c76bdbe5
+          --- /dev/null
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/utility/BleUuid.kt
+          @@ -0,0 +1,33 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain.utility
+          +
+          +import java.util.UUID
+          +
+          +private val shortUuid = Regex("[0-9a-fA-F]{4}")
+          +private val fullUuid = Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+          +
+          +/** Accepts a full UUID or its 16-bit short form, such as FFE1. Null when it is neither. */
+          +fun parseBleUuid(text: String): UUID? {
+          +    val value = text.trim()
+          +    return when {
+          +        shortUuid.matches(value) -> UUID.fromString("0000$value-0000-1000-8000-00805f9b34fb")
+          +        fullUuid.matches(value) -> UUID.fromString(value)
+          +        else -> null
+          +    }
+          +}
+          diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/BleUuidTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/BleUuidTest.kt
+          new file mode 100644
+          index 00000000..b4e08279
+          --- /dev/null
+          +++ b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/BleUuidTest.kt
+          @@ -0,0 +1,42 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain
+          +
+          +import com.rtbishop.look4sat.core.domain.utility.parseBleUuid
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Assert.assertNull
+          +import org.junit.Test
+          +
+          +class BleUuidTest {
+          +
+          +    @Test
+          +    fun `short and full forms give the same id`() {
+          +        val expected = "0000ffe1-0000-1000-8000-00805f9b34fb"
+          +
+          +        assertEquals(expected, parseBleUuid("FFE1").toString())
+          +        assertEquals(expected, parseBleUuid(" ffe1 ").toString())
+          +        assertEquals(expected, parseBleUuid("0000FFE1-0000-1000-8000-00805F9B34FB").toString())
+          +    }
+          +
+          +    @Test
+          +    fun `anything else is rejected`() {
+          +        listOf("", "FFE", "FFE12", "GGGG", "0000ffe1", "0000ffe1-0000-1000-8000").forEach {
+          +            assertNull(parseBleUuid(it))
+          +        }
+          +    }
+          +}
+          PATCH_END
+          git apply --verbose /tmp/part5.patch
+
+      - name: Add Bluetooth LE link
+        run: |
+          cat > /tmp/part6.patch <<'PATCH_END'
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
+          new file mode 100644
+          index 00000000..6442814f
+          --- /dev/null
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
+          @@ -0,0 +1,196 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +import android.annotation.SuppressLint
+          +import android.bluetooth.BluetoothDevice
+          +import android.bluetooth.BluetoothGatt
+          +import android.bluetooth.BluetoothGattCallback
+          +import android.bluetooth.BluetoothGattCharacteristic
+          +import android.bluetooth.BluetoothManager
+          +import android.bluetooth.BluetoothProfile
+          +import android.bluetooth.BluetoothStatusCodes
+          +import android.content.Context
+          +import android.os.Build
+          +import android.os.SystemClock
+          +import android.util.Log
+          +import com.rtbishop.look4sat.core.domain.model.BluetoothLeSettings
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+          +import com.rtbishop.look4sat.core.domain.utility.parseBleUuid
+          +import kotlinx.coroutines.flow.MutableStateFlow
+          +import kotlinx.coroutines.flow.StateFlow
+          +
+          +/** Writes text to one characteristic of a Bluetooth LE device, connecting when there is something to send. */
+          +@SuppressLint("MissingPermission")
+          +class BleLink(
+          +    private val context: Context,
+          +    private val bluetoothManager: BluetoothManager,
+          +    private val address: String,
+          +    settings: BluetoothLeSettings
+          +) {
+          +    private val tag = "BleLink"
+          +    private val serviceId = parseBleUuid(settings.service)
+          +    private val characteristicId = parseBleUuid(settings.characteristic)
+          +    private val outbox = BleOutbox()
+          +    private val lock = Any()
+          +    private var gatt: BluetoothGatt? = null
+          +    private var characteristic: BluetoothGattCharacteristic? = null
+          +    private var lastAttemptMs: Long? = null
+          +    private var isClosed = false
+          +
+          +    private val _status = MutableStateFlow<ReporterStatus?>(null)
+          +    val status: StateFlow<ReporterStatus?> = _status
+          +
+          +    fun send(text: String) {
+          +        synchronized(lock) {
+          +            // A missing channel will not appear by itself, so there is no point in connecting again
+          +            if (isClosed || _status.value == ReporterStatus.ChannelNotFound) return
+          +            outbox.put(text.toByteArray())
+          +            if (gatt == null) connect() else writeNext()
+          +        }
+          +    }
+          +
+          +    fun close() {
+          +        synchronized(lock) {
+          +            isClosed = true
+          +            release()
+          +            _status.value = null
+          +        }
+          +    }
+          +
+          +    private fun connect() {
+          +        if (serviceId == null || characteristicId == null) {
+          +            _status.value = ReporterStatus.ChannelNotFound
+          +            return
+          +        }
+          +        val now = SystemClock.elapsedRealtime()
+          +        lastAttemptMs?.let { if (now - it < RETRY_DELAY_MS) return }
+          +        lastAttemptMs = now
+          +        _status.value = ReporterStatus.Connecting
+          +        try {
+          +            val device = bluetoothManager.adapter.getRemoteDevice(address.trim().uppercase())
+          +            gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+          +        } catch (e: Exception) {
+          +            // Bluetooth is absent, the address is malformed or the permission was revoked
+          +            Log.e(tag, "Connect error: ${e.message}")
+          +        }
+          +        if (gatt == null) _status.value = ReporterStatus.Disconnected
+          +    }
+          +
+          +    private fun writeNext() {
+          +        val target = characteristic ?: return
+          +        val chunk = outbox.take() ?: return
+          +        val isStarted = try {
+          +            write(target, chunk)
+          +        } catch (e: SecurityException) {
+          +            Log.e(tag, "Write error: ${e.message}")
+          +            false
+          +        }
+          +        if (!isStarted) {
+          +            outbox.finish(false)
+          +            _status.value = ReporterStatus.WriteFailed
+          +        }
+          +    }
+          +
+          +    @Suppress("DEPRECATION")
+          +    private fun write(target: BluetoothGattCharacteristic, chunk: ByteArray): Boolean {
+          +        val connection = gatt ?: return false
+          +        val writeType = if (target.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) {
+          +            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+          +        } else {
+          +            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+          +        }
+          +        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          +            connection.writeCharacteristic(target, chunk, writeType) == BluetoothStatusCodes.SUCCESS
+          +        } else {
+          +            target.writeType = writeType
+          +            target.value = chunk
+          +            connection.writeCharacteristic(target)
+          +        }
+          +    }
+          +
+          +    private fun release() {
+          +        try {
+          +            gatt?.disconnect()
+          +            gatt?.close()
+          +        } catch (e: SecurityException) {
+          +            Log.e(tag, "Release error: ${e.message}")
+          +        }
+          +        gatt = null
+          +        characteristic = null
+          +        outbox.clear()
+          +    }
+          +
+          +    // Called on a system thread. Events from a connection that was already released are ignored.
+          +    private val callback = object : BluetoothGattCallback() {
+          +
+          +        override fun onConnectionStateChange(source: BluetoothGatt, status: Int, newState: Int) {
+          +            handle(source) {
+          +                val isConnected = newState == BluetoothProfile.STATE_CONNECTED
+          +                if (status == BluetoothGatt.GATT_SUCCESS && isConnected && source.discoverServices()) return@handle
+          +                Log.i(tag, "Disconnected from $address, status $status")
+          +                release()
+          +                _status.value = ReporterStatus.Disconnected
+          +            }
+          +        }
+          +
+          +        override fun onServicesDiscovered(source: BluetoothGatt, status: Int) {
+          +            handle(source) {
+          +                if (status != BluetoothGatt.GATT_SUCCESS) {
+          +                    release()
+          +                    _status.value = ReporterStatus.Disconnected
+          +                    return@handle
+          +                }
+          +                val service = serviceId?.let { source.getService(it) }
+          +                val found = characteristicId?.let { service?.getCharacteristic(it) }
+          +                if (found == null || found.properties and WRITABLE == 0) {
+          +                    release()
+          +                    _status.value = ReporterStatus.ChannelNotFound
+          +                    return@handle
+          +                }
+          +                characteristic = found
+          +                _status.value = ReporterStatus.Connected
+          +                writeNext()
+          +            }
+          +        }
+          +
+          +        override fun onCharacteristicWrite(
+          +            source: BluetoothGatt,
+          +            characteristic: BluetoothGattCharacteristic,
+          +            status: Int
+          +        ) {
+          +            handle(source) {
+          +                val isSuccess = status == BluetoothGatt.GATT_SUCCESS
+          +                outbox.finish(isSuccess)
+          +                _status.value = if (isSuccess) ReporterStatus.Sending else ReporterStatus.WriteFailed
+          +                writeNext()
+          +            }
+          +        }
+          +    }
+          +
+          +    // The lock is held while connecting, so the first event always finds the new connection in place
+          +    private inline fun handle(source: BluetoothGatt, action: () -> Unit) {
+          +        synchronized(lock) { if (gatt === source) action() }
+          +    }
+          +
+          +    private companion object {
+          +        const val RETRY_DELAY_MS = 5_000L
+          +        const val WRITABLE = BluetoothGattCharacteristic.PROPERTY_WRITE or
+          +            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
+          +    }
+          +}
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
+          index 17721c81..27987125 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
+          @@ -21,7 +21,10 @@ import android.bluetooth.BluetoothManager
+           import android.bluetooth.BluetoothSocket
+           import android.util.Log
+           import com.rtbishop.look4sat.core.domain.repository.IReporter
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+           import kotlinx.coroutines.CoroutineScope
+          +import kotlinx.coroutines.flow.Flow
+          +import kotlinx.coroutines.flow.emptyFlow
+           import kotlinx.coroutines.launch
+           import kotlinx.coroutines.sync.Mutex
+           import kotlinx.coroutines.sync.withLock
+          @@ -32,9 +35,13 @@ class BluetoothReporter(
+               private val bluetoothManager: BluetoothManager,
+               private val reporterScope: CoroutineScope,
+               private val rotatorDeviceId: String,
+          -    private val frequencyDeviceId: String
+          +    private val frequencyDeviceId: String,
+          +    /** Set when the frequency goes to a Bluetooth LE device instead of a serial port. */
+          +    private val frequencyLink: BleLink? = null
+           ) : IReporter {
+           
+          +    override val status: Flow<ReporterStatus?> = frequencyLink?.status ?: emptyFlow()
+          +
+               private val tag = "BTReporter"
+               private val sppId: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
+               private val writeMutex = Mutex()
+          @@ -64,15 +71,23 @@ class BluetoothReporter(
+           
+               override fun reportFrequency(format: String, frequency: Long) {
+                   reporterScope.launch {
+          -            ensureFrequencyConnected()
+          -            if (!frequencyConnected) return@launch
+                       val command = format
+                           .replace($$"$FREQ", frequency.toString())
+                           .unescapeControlChars()
+          +            if (frequencyLink != null) {
+          +                frequencyLink.send(command)
+          +                return@launch
+          +            }
+          +            ensureFrequencyConnected()
+          +            if (!frequencyConnected) return@launch
+                       write(frequencyStream, command) { frequencyConnected = false }
+                   }
+               }
+           
+          +    override fun close() {
+          +        frequencyLink?.close()
+          +    }
+          +
+               private fun ensureRotatorConnected() {
+                   if (rotatorConnected || rotatorConnecting || rotatorDeviceId.isBlank()) return
+                   reporterScope.launch {
+          PATCH_END
+          git apply --verbose /tmp/part6.patch
+
+      - name: Add Bluetooth LE storage and tests
+        run: |
+          cat > /tmp/part7.patch <<'PATCH_END'
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleOutbox.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleOutbox.kt
+          new file mode 100644
+          index 00000000..cd963343
+          --- /dev/null
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleOutbox.kt
+          @@ -0,0 +1,68 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +/**
+          + * Holds what is waiting to be written to a Bluetooth LE characteristic. Only one write may be in
+          + * flight, so a newer message replaces one that has not started yet: an old frequency is of no use.
+          + */
+          +class BleOutbox(private val chunkSize: Int = DEFAULT_CHUNK_SIZE) {
+          +
+          +    private val chunks = ArrayDeque<ByteArray>()
+          +    private var pending: ByteArray? = null
+          +    private var isWriting = false
+          +
+          +    @Synchronized
+          +    fun put(message: ByteArray) {
+          +        pending = message.takeIf { it.isNotEmpty() }
+          +    }
+          +
+          +    /** The next chunk to write, or null when a write is in flight or nothing is waiting. */
+          +    @Synchronized
+          +    fun take(): ByteArray? {
+          +        if (isWriting) return null
+          +        if (chunks.isEmpty()) {
+          +            pending?.let { message ->
+          +                for (start in message.indices step chunkSize) {
+          +                    chunks.addLast(message.copyOfRange(start, minOf(start + chunkSize, message.size)))
+          +                }
+          +            }
+          +            pending = null
+          +        }
+          +        return chunks.removeFirstOrNull()?.also { isWriting = true }
+          +    }
+          +
+          +    /** Ends the write in flight. The rest of a message is dropped when a part of it has failed. */
+          +    @Synchronized
+          +    fun finish(isSuccess: Boolean) {
+          +        isWriting = false
+          +        if (!isSuccess) chunks.clear()
+          +    }
+          +
+          +    @Synchronized
+          +    fun clear() {
+          +        isWriting = false
+          +        chunks.clear()
+          +        pending = null
+          +    }
+          +
+          +    private companion object {
+          +        /** Payload that fits the smallest ATT packet every device supports. */
+          +        const val DEFAULT_CHUNK_SIZE = 20
+          +    }
+          +}
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/injection/MainContainer.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/injection/MainContainer.kt
+          index bb02b182..83a7ec8b 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/injection/MainContainer.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/injection/MainContainer.kt
+          @@ -27,6 +27,7 @@ import androidx.room.Room
+           import com.rtbishop.look4sat.core.data.database.DATABASE_NAME
+           import com.rtbishop.look4sat.core.data.database.MIGRATION_1_2
+           import com.rtbishop.look4sat.core.data.database.Look4SatDb
+          +import com.rtbishop.look4sat.core.data.framework.BleLink
+           import com.rtbishop.look4sat.core.data.framework.BluetoothReporter
+           import com.rtbishop.look4sat.core.data.framework.Ft817Controller
+           import com.rtbishop.look4sat.core.data.framework.Ic705Controller
+          @@ -98,7 +99,9 @@ class MainContainer(private val context: Context) : IMainContainer {
+                       manager,
+                       CoroutineScope(Dispatchers.IO),
+                       rc.bluetoothRotatorAddress,
+          -            rc.bluetoothFrequencyAddress
+          +            rc.bluetoothFrequencyAddress,
+          +            rc.bluetoothFrequencyLe.takeIf { it.isEnabled }
+          +                ?.let { BleLink(context, manager, rc.bluetoothFrequencyAddress, it) }
+                   )
+               }
+           
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
+          index 7541e6b4..95d24f03 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
+          @@ -27,6 +27,7 @@ import com.rtbishop.look4sat.core.domain.model.DataSourcesSettings
+           import com.rtbishop.look4sat.core.domain.model.DatabaseState
+           import com.rtbishop.look4sat.core.domain.model.OtherSettings
+           import com.rtbishop.look4sat.core.domain.model.PassesSettings
+          +import com.rtbishop.look4sat.core.domain.model.BluetoothLeSettings
+           import com.rtbishop.look4sat.core.domain.model.RCSettings
+           import com.rtbishop.look4sat.core.domain.model.RadioControlSettings
+           import com.rtbishop.look4sat.core.domain.model.Constants
+          @@ -56,6 +57,9 @@ class SettingsRepo(
+               private val keyBluetoothFrequencyState = "bluetoothFrequencyState"
+               private val keyBluetoothFrequencyAddress = "bluetoothFrequencyAddress"
+               private val keyBluetoothFrequencyFormat = "bluetoothFrequencyFormat"
+          +    private val keyBluetoothFrequencyLe = "bluetoothFrequencyLe"
+          +    private val keyBluetoothFrequencyLeService = "bluetoothFrequencyLeService"
+          +    private val keyBluetoothFrequencyLeCharacteristic = "bluetoothFrequencyLeCharacteristic"
+               private val keyFilterShowDeepSpace = "filterShowDeepSpace"
+               private val keyFilterHoursAhead = "filterHoursAhead"
+               private val keyFilterMinElevation = "filterMinElevation"
+          @@ -322,6 +326,9 @@ class SettingsRepo(
+                       putBoolean(keyBluetoothFrequencyState, settings.bluetoothFrequencyState)
+                       putString(keyBluetoothFrequencyFormat, settings.bluetoothFrequencyFormat)
+                       putString(keyBluetoothFrequencyAddress, settings.bluetoothFrequencyAddress)
+          +            putBoolean(keyBluetoothFrequencyLe, settings.bluetoothFrequencyLe.isEnabled)
+          +            putString(keyBluetoothFrequencyLeService, settings.bluetoothFrequencyLe.service)
+          +            putString(keyBluetoothFrequencyLeCharacteristic, settings.bluetoothFrequencyLe.characteristic)
+                   }
+                   _rcSettings.value = settings.copy(frequencyOffsetHz = clampedFreqOffsetHz)
+               }
+          @@ -343,8 +350,19 @@ class SettingsRepo(
+                   bluetoothRotatorAddress = preferences.getString(keyBluetoothRotatorAddress, null) ?: "00:0C:BF:13:80:5D",
+                   bluetoothFrequencyState = preferences.getBoolean(keyBluetoothFrequencyState, false),
+                   bluetoothFrequencyAddress = preferences.getString(keyBluetoothFrequencyAddress, null) ?: "00:0C:BF:13:80:5D",
+          -        bluetoothFrequencyFormat = preferences.getString(keyBluetoothFrequencyFormat, null) ?: $$"F $FREQ"
+          +        bluetoothFrequencyFormat = preferences.getString(keyBluetoothFrequencyFormat, null) ?: $$"F $FREQ",
+          +        bluetoothFrequencyLe = getBluetoothLeSettings()
+               )
+          +
+          +    private fun getBluetoothLeSettings(): BluetoothLeSettings {
+          +        val default = BluetoothLeSettings()
+          +        return BluetoothLeSettings(
+          +            isEnabled = preferences.getBoolean(keyBluetoothFrequencyLe, default.isEnabled),
+          +            service = preferences.getString(keyBluetoothFrequencyLeService, null) ?: default.service,
+          +            characteristic = preferences.getString(keyBluetoothFrequencyLeCharacteristic, null)
+          +                ?: default.characteristic
+          +        )
+          +    }
+               //endregion
+           
+               //region # Other settings
+          diff --git a/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/BleOutboxTest.kt b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/BleOutboxTest.kt
+          new file mode 100644
+          index 00000000..06366ae5
+          --- /dev/null
+          +++ b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/BleOutboxTest.kt
+          @@ -0,0 +1,88 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Assert.assertNull
+          +import org.junit.Test
+          +
+          +class BleOutboxTest {
+          +
+          +    private val outbox = BleOutbox(chunkSize = 4)
+          +
+          +    private fun put(text: String) = outbox.put(text.toByteArray())
+          +
+          +    private fun take(): String? = outbox.take()?.let { String(it) }
+          +
+          +    @Test
+          +    fun `long message is split and sent in order`() {
+          +        put("F 437805000")
+          +        val sent = generateSequence { take()?.also { outbox.finish(true) } }.toList()
+          +
+          +        assertEquals(listOf("F 43", "7805", "000"), sent)
+          +    }
+          +
+          +    @Test
+          +    fun `only one write is in flight`() {
+          +        put("AAAA")
+          +        assertEquals("AAAA", take())
+          +        put("BBBB")
+          +        assertNull(take())
+          +        outbox.finish(true)
+          +        assertEquals("BBBB", take())
+          +    }
+          +
+          +    @Test
+          +    fun `newer message replaces one that has not started`() {
+          +        put("AAAA")
+          +        put("BBBB")
+          +        assertEquals("BBBB", take())
+          +        outbox.finish(true)
+          +        assertNull(take())
+          +    }
+          +
+          +    @Test
+          +    fun `message in progress is completed before a newer one`() {
+          +        put("AAAABB")
+          +        assertEquals("AAAA", take())
+          +        put("CC")
+          +        outbox.finish(true)
+          +        assertEquals("BB", take())
+          +        outbox.finish(true)
+          +        assertEquals("CC", take())
+          +    }
+          +
+          +    @Test
+          +    fun `failed write drops the rest of its message`() {
+          +        put("AAAABB")
+          +        take()
+          +        put("CC")
+          +        outbox.finish(false)
+          +        assertEquals("CC", take())
+          +    }
+          +
+          +    @Test
+          +    fun `nothing is left after clear or an empty message`() {
+          +        put("AAAABB")
+          +        take()
+          +        outbox.clear()
+          +        assertNull(take())
+          +        put("")
+          +        assertNull(take())
+          +    }
+          +}
+          PATCH_END
+          git apply --verbose /tmp/part7.patch
+
+      - name: Add Bluetooth LE screens
+        run: |
+          cat > /tmp/part8.patch <<'PATCH_END'
+          diff --git a/core/presentation/src/main/res/values/strings.xml b/core/presentation/src/main/res/values/strings.xml
+          index 326069c0..bf38a825 100644
+          --- a/core/presentation/src/main/res/values/strings.xml
+          +++ b/core/presentation/src/main/res/values/strings.xml
+          @@ -142,6 +142,12 @@
+               <string name="radar_cue_vibrate">Alert: vibrate</string>
+               <string name="radar_cue_beep">Alert: vibrate + beep</string>
+               <string name="radar_cue_silent">Alert: off</string>
+          +    <string name="radar_le_connecting">Bluetooth LE: connecting</string>
+          +    <string name="radar_le_connected">Bluetooth LE: connected</string>
+          +    <string name="radar_le_sending">Bluetooth LE: sending frequency</string>
+          +    <string name="radar_le_write_failed">Bluetooth LE: connected, but the device refused the data</string>
+          +    <string name="radar_le_not_found">Bluetooth LE: check the service and characteristic</string>
+          +    <string name="radar_le_disconnected">Bluetooth LE: not connected, retrying</string>
+               <string name="radar_doppler_tx_hint">Enter TX freq (MHz)</string>
+               <string name="radar_doppler_rx_hint">Enter RX freq (MHz)</string>
+               <string name="radar_doppler_offset_hint">Offset (kHz)</string>
+          @@ -272,6 +278,9 @@
+               <string name="prefs_bt_frequency_switch">Enable frequency output</string>
+               <string name="prefs_bt_frequency_device_hint">Device ID</string>
+               <string name="prefs_bt_frequency_output_hint">Format</string>
+          +    <string name="prefs_bt_le_switch">Use Bluetooth LE for frequency</string>
+          +    <string name="prefs_bt_le_service_hint">Service</string>
+          +    <string name="prefs_bt_le_characteristic_hint">Characteristic</string>
+               <string name="prefs_bt_perm_error">Check your bluetooth permission</string>
+               <string name="prefs_net_perm_error">Check your network permission</string>
+           
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          index 18a1f626..f9801f11 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          @@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+           import androidx.lifecycle.viewmodel.compose.viewModel
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
+           import com.rtbishop.look4sat.core.domain.repository.IContainerProvider
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+           import com.rtbishop.look4sat.core.domain.utility.DopplerFrequencyCalculator
+           import com.rtbishop.look4sat.core.domain.utility.toDegrees
+           import com.rtbishop.look4sat.core.presentation.EmptyListCard
+          @@ -176,6 +177,7 @@ private fun RadarScreen(
+                       val now by timeNow.collectAsStateWithLifecycle()
+                       ChannelCueCard(cue, uiState.transceivers.selectedUuid, now)
+                   }
+          +        uiState.bluetoothStatus?.let { BluetoothStatusCard(it) }
+                   if (isVertical) {
+                       RadarCard(uiState, Modifier.weight(1f))
+                       PagerCard(uiState, onAction, requestMicPermission, requestSaveImage, Modifier.weight(1f))
+          @@ -188,6 +190,25 @@ private fun RadarScreen(
+               }
+           }
+           
+          +@Composable
+          +private fun BluetoothStatusCard(status: ReporterStatus) {
+          +    val textId = when (status) {
+          +        ReporterStatus.Connecting -> R.string.radar_le_connecting
+          +        ReporterStatus.Connected -> R.string.radar_le_connected
+          +        ReporterStatus.Sending -> R.string.radar_le_sending
+          +        ReporterStatus.WriteFailed -> R.string.radar_le_write_failed
+          +        ReporterStatus.ChannelNotFound -> R.string.radar_le_not_found
+          +        ReporterStatus.Disconnected -> R.string.radar_le_disconnected
+          +    }
+          +    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+          +        Text(
+          +            text = stringResource(textId),
+          +            fontSize = 14.sp,
+          +            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+          +        )
+          +    }
+          +}
+          +
+           @Composable
+           private fun PagerCard(
+               uiState: RadarState,
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          index 122b0732..3bd88618 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          @@ -22,6 +22,7 @@ import com.rtbishop.look4sat.core.domain.predict.CelestialComputer
+           import com.rtbishop.look4sat.core.domain.predict.ChannelCue
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPass
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+           import com.rtbishop.look4sat.core.domain.sstv.SstvFrame
+           import com.rtbishop.look4sat.core.domain.sstv.SstvQualityMetrics
+           
+          @@ -67,7 +68,8 @@ data class RadarState(
+               val transceivers: TransceiverSubState = TransceiverSubState(),
+               val radioControl: RadioControlSubState = RadioControlSubState(),
+               val sstv: SstvSubState = SstvSubState(),
+          -    val calculatorOffsetKHz: String = ""
+          +    val calculatorOffsetKHz: String = "",
+          +    val bluetoothStatus: ReporterStatus? = null
+           )
+           
+           enum class SstvStatus { Idle, Recording }
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          index f27ec293..f9592a38 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          @@ -113,6 +113,13 @@ class RadarViewModel(
+                   collectStationPositionChanges()
+                   collectPassAndStartTickLoop()
+                   collectRadioTrackingState()
+          +        collectBluetoothStatus()
+          +    }
+          +
+          +    private fun collectBluetoothStatus() {
+          +        viewModelScope.launch {
+          +            bluetoothReporter.status.collect { status -> _uiState.update { it.copy(bluetoothStatus = status) } }
+          +        }
+               }
+           
+               // Starts sensor collection if not already running.
+          @@ -313,6 +320,7 @@ class RadarViewModel(
+           
+               override fun onCleared() {
+                   stopSensorCollection()
+          +        bluetoothReporter.close()
+               }
+           
+               fun onAction(action: RadarAction) {
+          diff --git a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt b/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
+          index 9f524a7d..e9a296f4 100644
+          --- a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
+          +++ b/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
+          @@ -35,6 +35,8 @@ import androidx.compose.foundation.lazy.LazyColumn
+           import androidx.compose.foundation.lazy.LazyListScope
+           import androidx.compose.foundation.lazy.itemsIndexed
+           import androidx.compose.foundation.lazy.rememberLazyListState
+          +import androidx.compose.foundation.rememberScrollState
+          +import androidx.compose.foundation.verticalScroll
+           import androidx.compose.material3.Checkbox
+           import androidx.compose.material3.FilterChip
+           import androidx.compose.material3.Icon
+          @@ -61,11 +63,13 @@ import androidx.compose.ui.text.style.TextAlign
+           import androidx.compose.ui.tooling.preview.Preview
+           import androidx.compose.ui.unit.dp
+           import androidx.compose.ui.unit.sp
+          +import com.rtbishop.look4sat.core.domain.model.BluetoothLeSettings
+           import com.rtbishop.look4sat.core.domain.model.RCSettings
+           import com.rtbishop.look4sat.core.domain.model.RadioControlSettings
+           import com.rtbishop.look4sat.core.domain.model.Constants
+           import com.rtbishop.look4sat.core.domain.source.NetworkResult
+           import com.rtbishop.look4sat.core.domain.source.Sources
+          +import com.rtbishop.look4sat.core.domain.utility.parseBleUuid
+           import com.rtbishop.look4sat.core.presentation.CardButton
+           import com.rtbishop.look4sat.core.presentation.DragReorderState
+           import com.rtbishop.look4sat.core.presentation.IconCard
+          @@ -576,7 +580,7 @@ fun PreviewBluetoothOutputDialog() {
+                           bluetoothFrequencyFormat = $$"F $FREQ"
+                       ),
+                       onDismiss = {},
+          -            onSave = { _, _, _, _, _, _ -> }
+          +            onSave = { _, _, _, _, _, _, _ -> }
+                   )
+               }
+           }
+          @@ -587,7 +591,7 @@ fun BluetoothOutputDialog(
+               onDismiss: () -> Unit,
+               onSave: (
+                   Boolean, String, String,
+          -        Boolean, String, String
+          +        Boolean, String, String, BluetoothLeSettings
+               ) -> Unit
+           ) {
+               val padding = LocalSpacing.current.large
+          @@ -601,10 +605,15 @@ fun BluetoothOutputDialog(
+                   rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyAddress) }
+               val frequencyFormat =
+                   rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyFormat) }
+          +    val leState = rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyLe.isEnabled) }
+          +    val leService = rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyLe.service) }
+          +    val leCharacteristic =
+          +        rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyLe.characteristic) }
+               val onAccept = {
+                   onSave(
+                       rotatorState.value, rotatorAddress.value, rotatorFormat.value,
+          -            frequencyState.value, frequencyAddress.value, frequencyFormat.value
+          +            frequencyState.value, frequencyAddress.value, frequencyFormat.value,
+          +            BluetoothLeSettings(leState.value, leService.value.trim(), leCharacteristic.value.trim())
+                   )
+                   onDismiss()
+               }
+          @@ -613,7 +622,11 @@ fun BluetoothOutputDialog(
+                   onCancel = onDismiss,
+                   onAccept = onAccept
+               ) {
+          -        Column(modifier = Modifier.padding(horizontal = padding)) {
+          +        Column(
+          +            modifier = Modifier
+          +                .verticalScroll(rememberScrollState())
+          +                .padding(horizontal = padding)
+          +        ) {
+                       OutputChannelSection(
+                           switchLabel = stringResource(R.string.prefs_bt_rotator_switch),
+                           enabled = rotatorState.value,
+          @@ -637,11 +650,65 @@ fun BluetoothOutputDialog(
+                           onFormatChange = { frequencyFormat.value = it },
+                           formatLabel = stringResource(R.string.prefs_bt_frequency_output_hint)
+                       )
+          +            BluetoothLeSection(
+          +                enabled = frequencyState.value,
+          +                isLe = leState.value,
+          +                onLeChange = { leState.value = it },
+          +                service = leService.value,
+          +                onServiceChange = { leService.value = it },
+          +                characteristic = leCharacteristic.value,
+          +                onCharacteristicChange = { leCharacteristic.value = it }
+          +            )
+                       Spacer(modifier = Modifier.height(12.dp))
+                   }
+               }
+           }
+           
+          +/** Switches the frequency output to Bluetooth LE and sets the channel it writes to. */
+          +@Composable
+          +private fun BluetoothLeSection(
+          +    enabled: Boolean,
+          +    isLe: Boolean,
+          +    onLeChange: (Boolean) -> Unit,
+          +    service: String,
+          +    onServiceChange: (String) -> Unit,
+          +    characteristic: String,
+          +    onCharacteristicChange: (String) -> Unit
+          +) {
+          +    Row(
+          +        horizontalArrangement = Arrangement.SpaceBetween,
+          +        verticalAlignment = Alignment.CenterVertically,
+          +        modifier = Modifier.fillMaxWidth()
+          +    ) {
+          +        Text(stringResource(R.string.prefs_bt_le_switch))
+          +        Switch(checked = isLe, onCheckedChange = onLeChange, enabled = enabled)
+          +    }
+          +    if (!isLe) return
+          +    Row(
+          +        horizontalArrangement = Arrangement.spacedBy(6.dp),
+          +        modifier = Modifier.fillMaxWidth()
+          +    ) {
+          +        OutlinedTextField(
+          +            value = service,
+          +            onValueChange = onServiceChange,
+          +            singleLine = true,
+          +            label = { Text(stringResource(R.string.prefs_bt_le_service_hint)) },
+          +            isError = parseBleUuid(service) == null,
+          +            modifier = Modifier.weight(0.5f),
+          +            enabled = enabled
+          +        )
+          +        OutlinedTextField(
+          +            value = characteristic,
+          +            onValueChange = onCharacteristicChange,
+          +            singleLine = true,
+          +            label = { Text(stringResource(R.string.prefs_bt_le_characteristic_hint)) },
+          +            isError = parseBleUuid(characteristic) == null,
+          +            modifier = Modifier.weight(0.5f),
+          +            enabled = enabled
+          +        )
+          +    }
+          +}
+          +
+           /**
+            * Reusable section for a switch-toggled output channel with address and format fields.
+            * Used by both Network and Bluetooth output dialogs.
+          diff --git a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsScreen.kt b/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsScreen.kt
+          index c6574bf3..ff227137 100644
+          --- a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsScreen.kt
+          +++ b/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsScreen.kt
+          @@ -161,13 +161,14 @@ private fun SettingsScreen(uiState: SettingsState, onAction: (SettingsAction) ->
+                   BluetoothOutputDialog(
+                       initialSettings = uiState.rcSettings,
+                       onDismiss = { dialogs.bluetooth = false },
+          -            onSave = { rotState, rotAddr, rotFmt, freqState, freqAddr, freqFmt ->
+          +            onSave = { rotState, rotAddr, rotFmt, freqState, freqAddr, freqFmt, freqLe ->
+                           onAction(
+                               SettingsAction.UpdateRC(
+                                   uiState.rcSettings.copy(
+                                       bluetoothRotatorState = rotState, bluetoothRotatorAddress = rotAddr,
+                                       bluetoothRotatorFormat = rotFmt, bluetoothFrequencyState = freqState,
+          -                            bluetoothFrequencyAddress = freqAddr, bluetoothFrequencyFormat = freqFmt
+          +                            bluetoothFrequencyAddress = freqAddr, bluetoothFrequencyFormat = freqFmt,
+          +                            bluetoothFrequencyLe = freqLe
+                                   )
+                               )
+                           )
+          PATCH_END
+          git apply --verbose /tmp/part8.patch
 
       - name: Build APK
         run: |
