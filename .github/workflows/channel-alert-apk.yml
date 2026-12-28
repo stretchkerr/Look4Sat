@@ -1,5 +1,5 @@
 # Builds a test copy of Look4Sat with a two-station pass filter, a channel change alert and a
-# Bluetooth LE frequency output.
+# Bluetooth LE frequency output that can also select memories on an AnyTone D878 with d878-cfw.
 # The patch is applied only inside the build. The source files in this repository are not changed.
 name: channel-alert-apk
 
@@ -1084,10 +1084,10 @@ jobs:
         run: |
           cat > /tmp/part5.patch <<'PATCH_END'
           diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
-          index b472fb07..18079302 100644
+          index b472fb07..a3b4d55e 100644
           --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
           +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
-          @@ -34,6 +34,13 @@ data class PassesSettings(
+          @@ -34,6 +34,15 @@ data class PassesSettings(
                val otherStationQth: String = ""
            )
            
@@ -1095,13 +1095,15 @@ jobs:
           +data class BluetoothLeSettings(
           +    val isEnabled: Boolean = false,
           +    val service: String = "FFE1",
-          +    val characteristic: String = "FFE3"
+          +    val characteristic: String = "FFE3",
+          +    /** Set to control an AnyTone D878 with custom firmware instead of sending the frequency as text. */
+          +    val radioCode: String = ""
           +)
           +
            data class RCSettings(
                val rotatorState: Boolean,
                val rotatorAddress: String,
-          @@ -50,7 +57,8 @@ data class RCSettings(
+          @@ -50,7 +59,8 @@ data class RCSettings(
                val bluetoothRotatorAddress: String,
                val bluetoothFrequencyState: Boolean,
                val bluetoothFrequencyFormat: String,
@@ -1112,10 +1114,10 @@ jobs:
            
            data class OtherSettings(
           diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
-          index b8edf7f5..4f98a8a5 100644
+          index b8edf7f5..29254e0f 100644
           --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
           +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
-          @@ -17,7 +17,19 @@
+          @@ -17,7 +17,24 @@
             */
            package com.rtbishop.look4sat.core.domain.repository
            
@@ -1123,7 +1125,12 @@ jobs:
           +import kotlinx.coroutines.flow.emptyFlow
           +
           +/** State of an output that can tell whether its messages arrive. */
-          +enum class ReporterStatus { Connecting, Connected, Sending, NoReply, WriteFailed, ChannelNotFound, Disconnected }
+          +enum class ReporterStatus {
+          +    Connecting, Connected, Sending, NoReply, WriteFailed, ChannelNotFound, Disconnected,
+          +
+          +    // Remote control of an AnyTone D878
+          +    SigningIn, WrongCode, Unsupported, TncModeOn, MemoryModeNeeded, ReadingZone, NoMemory, RadioBusy, Tuned
+          +}
           +
            interface IReporter {
                fun reportRotation(format: String, azimuth: Double, elevation: Double)
@@ -1174,6 +1181,49 @@ jobs:
           +        else -> null
           +    }
           +}
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/utility/RadioCode.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/utility/RadioCode.kt
+          new file mode 100644
+          index 00000000..831bddec
+          --- /dev/null
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/utility/RadioCode.kt
+          @@ -0,0 +1,37 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain.utility
+          +
+          +import java.security.MessageDigest
+          +
+          +private const val RADIO_CODE_CHARS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+          +private const val RADIO_CODE_LENGTH = 8
+          +private const val RADIO_KEY_LENGTH = 16
+          +
+          +/**
+          + * The key that unlocks remote control in the D878 custom firmware, made from the 8-character code
+          + * shown when the firmware was built. Null when [code] is not a valid code. Case, spaces and dashes
+          + * are ignored, and the letters O, I and L are read as the digits they resemble.
+          + */
+          +fun radioCodeToKey(code: String): ByteArray? {
+          +    val value = code.uppercase().filter { it.isLetterOrDigit() }
+          +        .replace('O', '0').replace('I', '1').replace('L', '1')
+          +    if (value.length != RADIO_CODE_LENGTH || value.any { it !in RADIO_CODE_CHARS }) return null
+          +    // The prefix is fixed by the firmware
+          +    return MessageDigest.getInstance("SHA-256").digest("kerchunk:$value".toByteArray()).copyOf(RADIO_KEY_LENGTH)
+          +}
           diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/BleUuidTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/BleUuidTest.kt
           new file mode 100644
           index 00000000..b4e08279
@@ -1222,6 +1272,55 @@ jobs:
           +        }
           +    }
           +}
+          diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/RadioCodeTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/RadioCodeTest.kt
+          new file mode 100644
+          index 00000000..c4ba8dd3
+          --- /dev/null
+          +++ b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/RadioCodeTest.kt
+          @@ -0,0 +1,43 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain
+          +
+          +import com.rtbishop.look4sat.core.domain.utility.radioCodeToKey
+          +import org.junit.Assert.assertArrayEquals
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Assert.assertNull
+          +import org.junit.Test
+          +
+          +class RadioCodeTest {
+          +
+          +    @Test
+          +    fun `key matches the example published with the firmware`() {
+          +        val key = radioCodeToKey("K7QM-3XRP")!!
+          +        assertEquals("9527aba8a3e17ec81df64cc8fc7b4d3f", key.joinToString("") { "%02x".format(it) })
+          +    }
+          +
+          +    @Test
+          +    fun `case, separators and lookalike letters do not matter`() {
+          +        assertArrayEquals(radioCodeToKey("K0Q1-3XRP"), radioCodeToKey(" koql 3xrp "))
+          +    }
+          +
+          +    @Test
+          +    fun `anything else is rejected`() {
+          +        listOf("", "K7QM3XR", "K7QM3XRPA", "K7QM3XRU").forEach { assertNull(it, radioCodeToKey(it)) }
+          +    }
+          +}
           PATCH_END
           git apply --verbose /tmp/part5.patch
 
@@ -1230,10 +1329,10 @@ jobs:
           cat > /tmp/part6.patch <<'PATCH_END'
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
           new file mode 100644
-          index 00000000..0b6aa060
+          index 00000000..add2c9d1
           --- /dev/null
           +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
-          @@ -0,0 +1,206 @@
+          @@ -0,0 +1,294 @@
           +/*
           + * Look4Sat. Amateur radio satellite tracker and pass predictor.
           + * Copyright (C) 2019-2026 Arty Bishop and contributors.
@@ -1258,6 +1357,8 @@ jobs:
           +import android.bluetooth.BluetoothGatt
           +import android.bluetooth.BluetoothGattCallback
           +import android.bluetooth.BluetoothGattCharacteristic
+          +import android.bluetooth.BluetoothGattDescriptor
+          +import android.bluetooth.BluetoothGattService
           +import android.bluetooth.BluetoothManager
           +import android.bluetooth.BluetoothProfile
           +import android.bluetooth.BluetoothStatusCodes
@@ -1268,10 +1369,14 @@ jobs:
           +import com.rtbishop.look4sat.core.domain.model.BluetoothLeSettings
           +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
           +import com.rtbishop.look4sat.core.domain.utility.parseBleUuid
+          +import com.rtbishop.look4sat.core.domain.utility.radioCodeToKey
           +import kotlinx.coroutines.flow.MutableStateFlow
           +import kotlinx.coroutines.flow.StateFlow
           +
-          +/** Writes text to one characteristic of a Bluetooth LE device, connecting when there is something to send. */
+          +/**
+          + * Writes the frequency to one characteristic of a Bluetooth LE device, connecting when there is
+          + * something to send. With a radio code in [settings] it controls an AnyTone D878 instead.
+          + */
           +@SuppressLint("MissingPermission")
           +class BleLink(
           +    private val context: Context,
@@ -1284,8 +1389,11 @@ jobs:
           +    private val characteristicId = parseBleUuid(settings.characteristic)
           +    private val outbox = BleOutbox()
           +    private val lock = Any()
+          +    private val session = settings.radioCode.takeIf { it.isNotBlank() }
+          +        ?.let { code -> D878Session(radioCodeToKey(code) ?: ByteArray(0), ::sendRequest) }
           +    private var gatt: BluetoothGatt? = null
           +    private var characteristic: BluetoothGattCharacteristic? = null
+          +    private var foundCharacteristic: BluetoothGattCharacteristic? = null
           +    private var lastAttemptMs: Long? = null
           +    private var writeStartedMs: Long? = null
           +    private var isClosed = false
@@ -1293,15 +1401,30 @@ jobs:
           +    private val _status = MutableStateFlow<ReporterStatus?>(null)
           +    val status: StateFlow<ReporterStatus?> = _status
           +
-          +    fun send(text: String) {
+          +    /** Sends [text], or keeps the radio on [frequencyHz] when it is under remote control. */
+          +    fun send(text: String, frequencyHz: Long) {
           +        synchronized(lock) {
           +            // A missing channel will not appear by itself, so there is no point in connecting again
           +            if (isClosed || _status.value == ReporterStatus.ChannelNotFound) return
-          +            outbox.put(text.toByteArray())
-          +            if (gatt == null) connect() else writeNext()
+          +            val now = SystemClock.elapsedRealtime()
+          +            // Android does not time out when a device connects but then stops answering
+          +            val isStuck = characteristic == null && now - (lastAttemptMs ?: now) > SETUP_TIMEOUT_MS
+          +            if (gatt != null && isStuck) {
+          +                release()
+          +                _status.value = ReporterStatus.Disconnected
+          +            }
+          +            if (session == null) outbox.put(text.toByteArray())
+          +            when {
+          +                gatt == null -> connect()
+          +                session == null -> writeNext()
+          +                characteristic != null -> {
+          +                    session.tick(now, frequencyHz)
+          +                    _status.value = session.status
+          +                }
+          +            }
           +            // Android may take many seconds to report a device that went out of range
           +            writeStartedMs?.let {
-          +                if (SystemClock.elapsedRealtime() - it >= REPLY_TIMEOUT_MS) _status.value = ReporterStatus.NoReply
+          +                if (now - it >= REPLY_TIMEOUT_MS) _status.value = ReporterStatus.NoReply
           +            }
           +        }
           +    }
@@ -1331,6 +1454,11 @@ jobs:
           +            Log.e(tag, "Connect error: ${e.message}")
           +        }
           +        if (gatt == null) _status.value = ReporterStatus.Disconnected
+          +    }
+          +
+          +    private fun sendRequest(data: ByteArray) {
+          +        outbox.put(data)
+          +        writeNext()
           +    }
           +
           +    private fun writeNext() {
@@ -1376,6 +1504,7 @@ jobs:
           +        }
           +        gatt = null
           +        characteristic = null
+          +        foundCharacteristic = null
           +        writeStartedMs = null
           +        outbox.clear()
           +    }
@@ -1407,10 +1536,29 @@ jobs:
           +                    _status.value = ReporterStatus.ChannelNotFound
           +                    return@handle
           +                }
-          +                characteristic = found
-          +                _status.value = ReporterStatus.Connected
-          +                writeNext()
+          +                foundCharacteristic = found
+          +                if (session == null || !enableReplies(source, service)) onReady()
           +            }
+          +        }
+          +
+          +        override fun onDescriptorWrite(source: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+          +            handle(source) { onReady() }
+          +        }
+          +
+          +        override fun onCharacteristicChanged(
+          +            source: BluetoothGatt,
+          +            characteristic: BluetoothGattCharacteristic,
+          +            value: ByteArray
+          +        ) {
+          +            handle(source) { onReply(value) }
+          +        }
+          +
+          +        // Android 12 and older call this one instead
+          +        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+          +        override fun onCharacteristicChanged(source: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+          +            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+          +            val value = characteristic.value ?: return
+          +            handle(source) { onReply(value) }
           +        }
           +
           +        override fun onCharacteristicWrite(
@@ -1422,9 +1570,45 @@ jobs:
           +                val isSuccess = status == BluetoothGatt.GATT_SUCCESS
           +                writeStartedMs = null
           +                outbox.finish(isSuccess)
-          +                _status.value = if (isSuccess) ReporterStatus.Sending else ReporterStatus.WriteFailed
+          +                when {
+          +                    !isSuccess -> _status.value = ReporterStatus.WriteFailed
+          +                    session == null -> _status.value = ReporterStatus.Sending
+          +                }
           +                writeNext()
           +            }
+          +        }
+          +    }
+          +
+          +    private fun onReady() {
+          +        characteristic = foundCharacteristic
+          +        if (session == null) {
+          +            _status.value = ReporterStatus.Connected
+          +            writeNext()
+          +        } else {
+          +            // The first request waits for the next frequency, because the module can lose an earlier one
+          +            session.reset()
+          +            _status.value = session.status
+          +        }
+          +    }
+          +
+          +    private fun onReply(value: ByteArray) {
+          +        val session = session ?: return
+          +        session.onData(value, SystemClock.elapsedRealtime())
+          +        _status.value = session.status
+          +    }
+          +
+          +    /** False when there will be no callback to wait for. */
+          +    @Suppress("DEPRECATION")
+          +    private fun enableReplies(source: BluetoothGatt, service: BluetoothGattService?): Boolean {
+          +        val replies = repliesId?.let { service?.getCharacteristic(it) } ?: return false
+          +        source.setCharacteristicNotification(replies, true)
+          +        val descriptor = notificationsId?.let { replies.getDescriptor(it) } ?: return false
+          +        val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+          +        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          +            source.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+          +        } else {
+          +            descriptor.value = value
+          +            source.writeDescriptor(descriptor)
           +        }
           +    }
           +
@@ -1436,12 +1620,15 @@ jobs:
           +    private companion object {
           +        const val RETRY_DELAY_MS = 5_000L
           +        const val REPLY_TIMEOUT_MS = 3_000L
+          +        const val SETUP_TIMEOUT_MS = 15_000L
+          +        val repliesId = parseBleUuid("FFE2")
+          +        val notificationsId = parseBleUuid("2902")
           +        const val WRITABLE = BluetoothGattCharacteristic.PROPERTY_WRITE or
           +            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
           +    }
           +}
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
-          index 17721c81..27987125 100644
+          index 17721c81..f0a167a3 100644
           --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
           +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
           @@ -21,7 +21,10 @@ import android.bluetooth.BluetoothManager
@@ -1480,7 +1667,7 @@ jobs:
                            .replace($$"$FREQ", frequency.toString())
                            .unescapeControlChars()
           +            if (frequencyLink != null) {
-          +                frequencyLink.send(command)
+          +                frequencyLink.send(command, frequency)
           +                return@launch
           +            }
           +            ensureFrequencyConnected()
@@ -1576,6 +1763,82 @@ jobs:
           +        const val DEFAULT_CHUNK_SIZE = 20
           +    }
           +}
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/KissCodec.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/KissCodec.kt
+          new file mode 100644
+          index 00000000..b0d5e4dd
+          --- /dev/null
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/KissCodec.kt
+          @@ -0,0 +1,70 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +/** KISS framing: a frame starts and ends with a marker byte, and markers inside it are escaped. */
+          +class KissDecoder(private val onFrame: (type: Int, body: ByteArray) -> Unit) {
+          +
+          +    private val frame = mutableListOf<Byte>()
+          +    private var isEscaped = false
+          +
+          +    /** Accepts data in pieces of any size. */
+          +    fun feed(data: ByteArray) {
+          +        for (byte in data) {
+          +            when {
+          +                byte == FRAME_END -> {
+          +                    val complete = frame.toByteArray()
+          +                    reset()
+          +                    if (complete.isNotEmpty()) onFrame(complete[0].toInt() and 0x0F, complete.copyOfRange(1, complete.size))
+          +                }
+          +                byte == ESCAPE -> isEscaped = true
+          +                isEscaped -> {
+          +                    isEscaped = false
+          +                    frame.add(if (byte == ESCAPED_END) FRAME_END else ESCAPE)
+          +                }
+          +                frame.size < MAX_FRAME_SIZE -> frame.add(byte)
+          +            }
+          +        }
+          +    }
+          +
+          +    fun reset() {
+          +        frame.clear()
+          +        isEscaped = false
+          +    }
+          +
+          +    companion object {
+          +        private const val FRAME_END = 0xC0.toByte()
+          +        private const val ESCAPE = 0xDB.toByte()
+          +        private const val ESCAPED_END = 0xDC.toByte()
+          +        private const val ESCAPED_ESCAPE = 0xDD.toByte()
+          +        private const val MAX_FRAME_SIZE = 1024
+          +
+          +        fun encode(type: Int, body: ByteArray): ByteArray {
+          +            val result = mutableListOf(FRAME_END, type.toByte())
+          +            for (byte in body) {
+          +                when (byte) {
+          +                    FRAME_END -> result += listOf(ESCAPE, ESCAPED_END)
+          +                    ESCAPE -> result += listOf(ESCAPE, ESCAPED_ESCAPE)
+          +                    else -> result += byte
+          +                }
+          +            }
+          +            result += FRAME_END
+          +            return result.toByteArray()
+          +        }
+          +    }
+          +}
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/injection/MainContainer.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/injection/MainContainer.kt
           index bb02b182..83a7ec8b 100644
           --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/injection/MainContainer.kt
@@ -1600,7 +1863,7 @@ jobs:
                }
            
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
-          index 7541e6b4..95d24f03 100644
+          index 7541e6b4..3641e2ea 100644
           --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
           +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/repository/SettingsRepo.kt
           @@ -27,6 +27,7 @@ import com.rtbishop.look4sat.core.domain.model.DataSourcesSettings
@@ -1611,27 +1874,29 @@ jobs:
            import com.rtbishop.look4sat.core.domain.model.RCSettings
            import com.rtbishop.look4sat.core.domain.model.RadioControlSettings
            import com.rtbishop.look4sat.core.domain.model.Constants
-          @@ -56,6 +57,9 @@ class SettingsRepo(
+          @@ -56,6 +57,10 @@ class SettingsRepo(
                private val keyBluetoothFrequencyState = "bluetoothFrequencyState"
                private val keyBluetoothFrequencyAddress = "bluetoothFrequencyAddress"
                private val keyBluetoothFrequencyFormat = "bluetoothFrequencyFormat"
           +    private val keyBluetoothFrequencyLe = "bluetoothFrequencyLe"
           +    private val keyBluetoothFrequencyLeService = "bluetoothFrequencyLeService"
           +    private val keyBluetoothFrequencyLeCharacteristic = "bluetoothFrequencyLeCharacteristic"
+          +    private val keyBluetoothFrequencyLeRadioCode = "bluetoothFrequencyLeRadioCode"
                private val keyFilterShowDeepSpace = "filterShowDeepSpace"
                private val keyFilterHoursAhead = "filterHoursAhead"
                private val keyFilterMinElevation = "filterMinElevation"
-          @@ -322,6 +326,9 @@ class SettingsRepo(
+          @@ -322,6 +327,10 @@ class SettingsRepo(
                        putBoolean(keyBluetoothFrequencyState, settings.bluetoothFrequencyState)
                        putString(keyBluetoothFrequencyFormat, settings.bluetoothFrequencyFormat)
                        putString(keyBluetoothFrequencyAddress, settings.bluetoothFrequencyAddress)
           +            putBoolean(keyBluetoothFrequencyLe, settings.bluetoothFrequencyLe.isEnabled)
           +            putString(keyBluetoothFrequencyLeService, settings.bluetoothFrequencyLe.service)
           +            putString(keyBluetoothFrequencyLeCharacteristic, settings.bluetoothFrequencyLe.characteristic)
+          +            putString(keyBluetoothFrequencyLeRadioCode, settings.bluetoothFrequencyLe.radioCode)
                    }
                    _rcSettings.value = settings.copy(frequencyOffsetHz = clampedFreqOffsetHz)
                }
-          @@ -343,8 +350,19 @@ class SettingsRepo(
+          @@ -343,8 +352,20 @@ class SettingsRepo(
                    bluetoothRotatorAddress = preferences.getString(keyBluetoothRotatorAddress, null) ?: "00:0C:BF:13:80:5D",
                    bluetoothFrequencyState = preferences.getBoolean(keyBluetoothFrequencyState, false),
                    bluetoothFrequencyAddress = preferences.getString(keyBluetoothFrequencyAddress, null) ?: "00:0C:BF:13:80:5D",
@@ -1646,7 +1911,8 @@ jobs:
           +            isEnabled = preferences.getBoolean(keyBluetoothFrequencyLe, default.isEnabled),
           +            service = preferences.getString(keyBluetoothFrequencyLeService, null) ?: default.service,
           +            characteristic = preferences.getString(keyBluetoothFrequencyLeCharacteristic, null)
-          +                ?: default.characteristic
+          +                ?: default.characteristic,
+          +            radioCode = preferences.getString(keyBluetoothFrequencyLeRadioCode, null) ?: default.radioCode
           +        )
           +    }
                //endregion
@@ -1746,6 +2012,60 @@ jobs:
           +        assertNull(take())
           +    }
           +}
+          diff --git a/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/KissDecoderTest.kt b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/KissDecoderTest.kt
+          new file mode 100644
+          index 00000000..c36aeb7a
+          --- /dev/null
+          +++ b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/KissDecoderTest.kt
+          @@ -0,0 +1,48 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +import org.junit.Assert.assertArrayEquals
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Test
+          +
+          +class KissDecoderTest {
+          +
+          +    @Test
+          +    fun `every byte value survives in pieces of any size`() {
+          +        val body = ByteArray(256) { it.toByte() }
+          +        for (size in listOf(1, 7, 20, 1000)) {
+          +            val frames = mutableListOf<Pair<Int, ByteArray>>()
+          +            val decoder = KissDecoder { type, data -> frames += type to data }
+          +            val encoded = KissDecoder.encode(6, body)
+          +            for (start in encoded.indices step size) {
+          +                decoder.feed(encoded.copyOfRange(start, minOf(start + size, encoded.size)))
+          +            }
+          +            assertEquals(1, frames.size)
+          +            assertEquals(6, frames[0].first)
+          +            assertArrayEquals(body, frames[0].second)
+          +        }
+          +    }
+          +
+          +    @Test
+          +    fun `markers inside a frame are escaped`() {
+          +        val encoded = KissDecoder.encode(6, byteArrayOf(0xC0.toByte(), 0xDB.toByte()))
+          +        val expected = intArrayOf(0xC0, 6, 0xDB, 0xDC, 0xDB, 0xDD, 0xC0).map { it.toByte() }.toByteArray()
+          +        assertArrayEquals(expected, encoded)
+          +    }
+          +}
           PATCH_END
           git apply --verbose /tmp/part7.patch
 
@@ -1753,10 +2073,10 @@ jobs:
         run: |
           cat > /tmp/part8.patch <<'PATCH_END'
           diff --git a/core/presentation/src/main/res/values/strings.xml b/core/presentation/src/main/res/values/strings.xml
-          index 326069c0..c4cb3ccc 100644
+          index 326069c0..d3762bae 100644
           --- a/core/presentation/src/main/res/values/strings.xml
           +++ b/core/presentation/src/main/res/values/strings.xml
-          @@ -142,6 +142,13 @@
+          @@ -142,6 +142,22 @@
                <string name="radar_cue_vibrate">Alert: vibrate</string>
                <string name="radar_cue_beep">Alert: vibrate + beep</string>
                <string name="radar_cue_silent">Alert: off</string>
@@ -1767,21 +2087,31 @@ jobs:
           +    <string name="radar_le_write_failed">Bluetooth LE: connected, but the device refused the data</string>
           +    <string name="radar_le_not_found">Bluetooth LE: check the service and characteristic</string>
           +    <string name="radar_le_disconnected">Bluetooth LE: not connected, retrying</string>
+          +    <string name="radar_le_signing_in">Bluetooth LE: signing in to the radio</string>
+          +    <string name="radar_le_wrong_code">Bluetooth LE: the radio code doesn\'t match</string>
+          +    <string name="radar_le_unsupported">Bluetooth LE: this firmware can\'t select memories</string>
+          +    <string name="radar_le_tnc_mode">Bluetooth LE: turn off TNC Mode on the radio</string>
+          +    <string name="radar_le_memory_mode">Bluetooth LE: switch the radio to memory mode</string>
+          +    <string name="radar_le_reading_zone">Bluetooth LE: reading the selected zone</string>
+          +    <string name="radar_le_no_memory">Bluetooth LE: no memory near this frequency in the selected zone</string>
+          +    <string name="radar_le_radio_busy">Bluetooth LE: radio busy, waiting</string>
+          +    <string name="radar_le_tuned">Bluetooth LE: radio is on the nearest memory</string>
                <string name="radar_doppler_tx_hint">Enter TX freq (MHz)</string>
                <string name="radar_doppler_rx_hint">Enter RX freq (MHz)</string>
                <string name="radar_doppler_offset_hint">Offset (kHz)</string>
-          @@ -272,6 +279,9 @@
+          @@ -272,6 +288,10 @@
                <string name="prefs_bt_frequency_switch">Enable frequency output</string>
                <string name="prefs_bt_frequency_device_hint">Device ID</string>
                <string name="prefs_bt_frequency_output_hint">Format</string>
           +    <string name="prefs_bt_le_switch">Use Bluetooth LE for frequency</string>
           +    <string name="prefs_bt_le_service_hint">Service</string>
           +    <string name="prefs_bt_le_characteristic_hint">Characteristic</string>
+          +    <string name="prefs_bt_le_radio_code_hint">D878 radio code (optional)</string>
                <string name="prefs_bt_perm_error">Check your bluetooth permission</string>
                <string name="prefs_net_perm_error">Check your network permission</string>
            
           diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
-          index 18a1f626..5a29ebd0 100644
+          index 18a1f626..51f07c08 100644
           --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
           +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
           @@ -28,6 +28,7 @@ import androidx.compose.animation.core.animateFloat
@@ -1828,7 +2158,7 @@ jobs:
                    if (isVertical) {
                        RadarCard(uiState, Modifier.weight(1f))
                        PagerCard(uiState, onAction, requestMicPermission, requestSaveImage, Modifier.weight(1f))
-          @@ -188,6 +195,34 @@ private fun RadarScreen(
+          @@ -188,6 +195,44 @@ private fun RadarScreen(
                }
            }
            
@@ -1842,11 +2172,21 @@ jobs:
           +        ReporterStatus.WriteFailed -> R.string.radar_le_write_failed
           +        ReporterStatus.ChannelNotFound -> R.string.radar_le_not_found
           +        ReporterStatus.Disconnected -> R.string.radar_le_disconnected
+          +        ReporterStatus.SigningIn -> R.string.radar_le_signing_in
+          +        ReporterStatus.WrongCode -> R.string.radar_le_wrong_code
+          +        ReporterStatus.Unsupported -> R.string.radar_le_unsupported
+          +        ReporterStatus.TncModeOn -> R.string.radar_le_tnc_mode
+          +        ReporterStatus.MemoryModeNeeded -> R.string.radar_le_memory_mode
+          +        ReporterStatus.ReadingZone -> R.string.radar_le_reading_zone
+          +        ReporterStatus.NoMemory -> R.string.radar_le_no_memory
+          +        ReporterStatus.RadioBusy -> R.string.radar_le_radio_busy
+          +        ReporterStatus.Tuned -> R.string.radar_le_tuned
           +    }
           +    val dotColor = when (status) {
-          +        ReporterStatus.Connected, ReporterStatus.Sending -> Color(0xFF4CAF50)
-          +        ReporterStatus.Connecting, ReporterStatus.NoReply -> Color(0xFFFFB000)
-          +        else -> Color(0xFFE57373)
+          +        ReporterStatus.Connected, ReporterStatus.Sending, ReporterStatus.Tuned -> Color(0xFF4CAF50)
+          +        ReporterStatus.Disconnected, ReporterStatus.WriteFailed, ReporterStatus.ChannelNotFound,
+          +        ReporterStatus.WrongCode, ReporterStatus.Unsupported -> Color(0xFFE57373)
+          +        else -> Color(0xFFFFB000)
           +    }
           +    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
           +        Row(
@@ -1912,7 +2252,7 @@ jobs:
            
                fun onAction(action: RadarAction) {
           diff --git a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt b/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
-          index 9f524a7d..e9a296f4 100644
+          index 9f524a7d..58269fac 100644
           --- a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
           +++ b/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
           @@ -35,6 +35,8 @@ import androidx.compose.foundation.lazy.LazyColumn
@@ -1924,7 +2264,7 @@ jobs:
            import androidx.compose.material3.Checkbox
            import androidx.compose.material3.FilterChip
            import androidx.compose.material3.Icon
-          @@ -61,11 +63,13 @@ import androidx.compose.ui.text.style.TextAlign
+          @@ -61,11 +63,14 @@ import androidx.compose.ui.text.style.TextAlign
            import androidx.compose.ui.tooling.preview.Preview
            import androidx.compose.ui.unit.dp
            import androidx.compose.ui.unit.sp
@@ -1935,10 +2275,11 @@ jobs:
            import com.rtbishop.look4sat.core.domain.source.NetworkResult
            import com.rtbishop.look4sat.core.domain.source.Sources
           +import com.rtbishop.look4sat.core.domain.utility.parseBleUuid
+          +import com.rtbishop.look4sat.core.domain.utility.radioCodeToKey
            import com.rtbishop.look4sat.core.presentation.CardButton
            import com.rtbishop.look4sat.core.presentation.DragReorderState
            import com.rtbishop.look4sat.core.presentation.IconCard
-          @@ -576,7 +580,7 @@ fun PreviewBluetoothOutputDialog() {
+          @@ -576,7 +581,7 @@ fun PreviewBluetoothOutputDialog() {
                            bluetoothFrequencyFormat = $$"F $FREQ"
                        ),
                        onDismiss = {},
@@ -1947,7 +2288,7 @@ jobs:
                    )
                }
            }
-          @@ -587,7 +591,7 @@ fun BluetoothOutputDialog(
+          @@ -587,7 +592,7 @@ fun BluetoothOutputDialog(
                onDismiss: () -> Unit,
                onSave: (
                    Boolean, String, String,
@@ -1956,7 +2297,7 @@ jobs:
                ) -> Unit
            ) {
                val padding = LocalSpacing.current.large
-          @@ -601,10 +605,15 @@ fun BluetoothOutputDialog(
+          @@ -601,10 +606,21 @@ fun BluetoothOutputDialog(
                    rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyAddress) }
                val frequencyFormat =
                    rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyFormat) }
@@ -1964,16 +2305,22 @@ jobs:
           +    val leService = rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyLe.service) }
           +    val leCharacteristic =
           +        rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyLe.characteristic) }
+          +    val leRadioCode = rememberSaveable { mutableStateOf(initialSettings.bluetoothFrequencyLe.radioCode) }
                val onAccept = {
                    onSave(
                        rotatorState.value, rotatorAddress.value, rotatorFormat.value,
           -            frequencyState.value, frequencyAddress.value, frequencyFormat.value
           +            frequencyState.value, frequencyAddress.value, frequencyFormat.value,
-          +            BluetoothLeSettings(leState.value, leService.value.trim(), leCharacteristic.value.trim())
+          +            BluetoothLeSettings(
+          +                isEnabled = leState.value,
+          +                service = leService.value.trim(),
+          +                characteristic = leCharacteristic.value.trim(),
+          +                radioCode = leRadioCode.value.trim()
+          +            )
                    )
                    onDismiss()
                }
-          @@ -613,7 +622,11 @@ fun BluetoothOutputDialog(
+          @@ -613,7 +629,11 @@ fun BluetoothOutputDialog(
                    onCancel = onDismiss,
                    onAccept = onAccept
                ) {
@@ -1986,7 +2333,7 @@ jobs:
                        OutputChannelSection(
                            switchLabel = stringResource(R.string.prefs_bt_rotator_switch),
                            enabled = rotatorState.value,
-          @@ -637,11 +650,65 @@ fun BluetoothOutputDialog(
+          @@ -637,11 +657,78 @@ fun BluetoothOutputDialog(
                            onFormatChange = { frequencyFormat.value = it },
                            formatLabel = stringResource(R.string.prefs_bt_frequency_output_hint)
                        )
@@ -1997,7 +2344,9 @@ jobs:
           +                service = leService.value,
           +                onServiceChange = { leService.value = it },
           +                characteristic = leCharacteristic.value,
-          +                onCharacteristicChange = { leCharacteristic.value = it }
+          +                onCharacteristicChange = { leCharacteristic.value = it },
+          +                radioCode = leRadioCode.value,
+          +                onRadioCodeChange = { leRadioCode.value = it }
           +            )
                        Spacer(modifier = Modifier.height(12.dp))
                    }
@@ -2013,7 +2362,9 @@ jobs:
           +    service: String,
           +    onServiceChange: (String) -> Unit,
           +    characteristic: String,
-          +    onCharacteristicChange: (String) -> Unit
+          +    onCharacteristicChange: (String) -> Unit,
+          +    radioCode: String,
+          +    onRadioCodeChange: (String) -> Unit
           +) {
           +    Row(
           +        horizontalArrangement = Arrangement.SpaceBetween,
@@ -2047,6 +2398,15 @@ jobs:
           +            enabled = enabled
           +        )
           +    }
+          +    OutlinedTextField(
+          +        value = radioCode,
+          +        onValueChange = onRadioCodeChange,
+          +        singleLine = true,
+          +        label = { Text(stringResource(R.string.prefs_bt_le_radio_code_hint)) },
+          +        isError = radioCode.isNotBlank() && radioCodeToKey(radioCode) == null,
+          +        modifier = Modifier.fillMaxWidth(),
+          +        enabled = enabled
+          +    )
           +}
           +
            /**
@@ -2075,6 +2435,462 @@ jobs:
                            )
           PATCH_END
           git apply --verbose /tmp/part8.patch
+
+      - name: Add D878 remote control
+        run: |
+          cat > /tmp/part9.patch <<'PATCH_END'
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt
+          new file mode 100644
+          index 00000000..56ad6fd3
+          --- /dev/null
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt
+          @@ -0,0 +1,230 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+          +import kotlin.math.abs
+          +
+          +/**
+          + * Follows a frequency on an AnyTone D878 with the custom firmware from github.com/mcdaniel67/d878-cfw.
+          + * The firmware cannot be given a frequency, but it can select a saved memory without writing to the
+          + * codeplug. So this reads the memories in the zone chosen on the radio and keeps the one with the
+          + * nearest receive frequency selected. Protocol: docs/remote.md in mcdaniel67/anytone878_kitchen.
+          + *
+          + * One request is outstanding at a time. Not thread-safe.
+          + */
+          +class D878Session(private val key: ByteArray, private val write: (ByteArray) -> Unit) {
+          +
+          +    private class Memory(val slot: Int, val channelId: Int, val frequencyHz: Long)
+          +
+          +    private val decoder = KissDecoder { type, body -> if (type == COMMAND_FRAME) onReply(body) }
+          +    private val memories = mutableListOf<Memory>()
+          +    private var zone = NONE
+          +    private var nextSlot = 0
+          +    private var activeSlot = NONE
+          +    private var targetHz = 0L
+          +    private var request: ByteArray? = null
+          +    private var requestMs = 0L
+          +    private var lastReplyMs = 0L
+          +    private var nowMs = 0L
+          +    private var missedReplies = 0
+          +    private var isOpen = false
+          +
+          +    var status = ReporterStatus.SigningIn
+          +        private set
+          +
+          +    /** Starts over on a new connection. */
+          +    fun reset() {
+          +        decoder.reset()
+          +        forgetZone()
+          +        request = null
+          +        missedReplies = 0
+          +        isOpen = false
+          +        status = ReporterStatus.SigningIn
+          +    }
+          +
+          +    /** Call about once a second: this also keeps the session open. */
+          +    fun tick(nowMs: Long, targetHz: Long) {
+          +        this.nowMs = nowMs
+          +        this.targetHz = targetHz
+          +        if (status == ReporterStatus.WrongCode) return
+          +        if (request != null) {
+          +            if (nowMs - requestMs < REPLY_TIMEOUT_MS) return
+          +            missedReplies++
+          +            if (missedReplies >= MAX_MISSED_REPLIES) {
+          +                isOpen = false
+          +                status = ReporterStatus.NoReply
+          +            }
+          +        }
+          +        // The radio closes a session that was idle, and then ignores everything except a new login
+          +        if (nowMs - lastReplyMs > SESSION_TIMEOUT_MS) isOpen = false
+          +        if (isOpen) send('S') else send('L', *key)
+          +    }
+          +
+          +    fun onData(data: ByteArray, nowMs: Long) {
+          +        this.nowMs = nowMs
+          +        decoder.feed(data)
+          +    }
+          +
+          +    private fun send(command: Char, vararg fields: Byte) {
+          +        val body = byteArrayOf('R'.code.toByte(), command.code.toByte(), *fields)
+          +        request = body
+          +        requestMs = nowMs
+          +        write(KissDecoder.encode(COMMAND_FRAME, body))
+          +    }
+          +
+          +    private fun onReply(body: ByteArray) {
+          +        val sent = request ?: return
+          +        if (body.size < 3 || body[0] != 'r'.code.toByte() || body[1] != sent[1]) return
+          +        val command = sent[1].toInt().toChar()
+          +        // Replies about memories repeat the request, so a late one cannot be mistaken for the current one
+          +        if (command == 'C' || command == 'M') {
+          +            val fields = sent.size - 2
+          +            if (body.size < 3 + fields) return
+          +            if ((0 until fields).any { body[3 + it] != sent[2 + it] }) return
+          +        }
+          +        request = null
+          +        missedReplies = 0
+          +        lastReplyMs = nowMs
+          +        when (command) {
+          +            'L' -> onLogin(body)
+          +            'S' -> onStatus(body)
+          +            'C' -> onMemories(body)
+          +            'M' -> onSelected(body)
+          +        }
+          +    }
+          +
+          +    private fun onLogin(body: ByteArray) {
+          +        isOpen = body.byteAt(2) == 1
+          +        if (isOpen) send('S') else status = ReporterStatus.WrongCode
+          +    }
+          +
+          +    private fun onStatus(body: ByteArray) {
+          +        if (body.size < STATUS_SIZE || body.byteAt(STATUS_REVISION) == 0) {
+          +            status = ReporterStatus.Unsupported
+          +            return
+          +        }
+          +        activeSlot = body.byteAt(STATUS_SLOT)
+          +        val activeZone = body.byteAt(STATUS_ZONE)
+          +        val isTransmitting = body.byteAt(STATUS_TRANSMITTING) != 0
+          +        when {
+          +            body.byteAt(STATUS_TNC_MODE) != 0 -> status = ReporterStatus.TncModeOn
+          +            activeZone == NONE -> status = ReporterStatus.MemoryModeNeeded
+          +            activeZone != zone -> {
+          +                forgetZone()
+          +                zone = activeZone
+          +                readMemories()
+          +            }
+          +            nextSlot != NONE -> readMemories()
+          +            else -> selectNearest(isTransmitting)
+          +        }
+          +    }
+          +
+          +    private fun readMemories() {
+          +        status = ReporterStatus.ReadingZone
+          +        send('C', zone.toByte(), nextSlot.toByte())
+          +    }
+          +
+          +    private fun onMemories(body: ByteArray) {
+          +        if (body.byteAt(2) != RESULT_OK) return onRefused(body.byteAt(2))
+          +        val following = body.byteAt(5)
+          +        for (index in 0 until body.byteAt(6)) {
+          +            val row = 7 + index * MEMORY_ROW_SIZE
+          +            if (body.size < row + MEMORY_ROW_SIZE) break
+          +            // Digital receive modes are odd numbers
+          +            if (body.byteAt(row + 3) and 1 != 0) continue
+          +            memories += Memory(
+          +                slot = body.byteAt(row),
+          +                channelId = body.byteAt(row + 1) or (body.byteAt(row + 2) shl 8),
+          +                frequencyHz = (0..3).fold(0L) { sum, i -> sum or (body.byteAt(row + 4 + i).toLong() shl 8 * i) } * 10
+          +            )
+          +        }
+          +        // A cursor that does not advance would never end
+          +        nextSlot = if (following > nextSlot) following else NONE
+          +        // The zone may have been changed on the radio in the meantime, so its status is needed again
+          +        if (nextSlot == NONE) send('S') else readMemories()
+          +    }
+          +
+          +    private fun selectNearest(isTransmitting: Boolean) {
+          +        val inRange = memories.filter { abs(it.frequencyHz - targetHz) <= MAX_OFFSET_HZ }
+          +        val distance = inRange.minOfOrNull { abs(it.frequencyHz - targetHz) }
+          +        val nearest = inRange.filter { abs(it.frequencyHz - targetHz) == distance }
+          +        when {
+          +            nearest.isEmpty() -> status = ReporterStatus.NoMemory
+          +            nearest.any { it.slot == activeSlot } -> status = ReporterStatus.Tuned
+          +            isTransmitting -> status = ReporterStatus.RadioBusy
+          +            else -> nearest.first().let {
+          +                send('M', zone.toByte(), it.slot.toByte(), it.channelId.toByte(), (it.channelId shr 8).toByte())
+          +            }
+          +        }
+          +    }
+          +
+          +    private fun onSelected(body: ByteArray) {
+          +        if (body.byteAt(2) == RESULT_OK) {
+          +            activeSlot = body.byteAt(4)
+          +            status = ReporterStatus.Tuned
+          +        } else {
+          +            onRefused(body.byteAt(2))
+          +        }
+          +    }
+          +
+          +    private fun onRefused(result: Int) {
+          +        status = when (result) {
+          +            RESULT_MEMORY_MODE_NEEDED -> ReporterStatus.MemoryModeNeeded
+          +            RESULT_TNC_MODE_ON -> ReporterStatus.TncModeOn
+          +            RESULT_STALE -> {
+          +                // The zone was edited, so it is read again after the next status
+          +                forgetZone()
+          +                ReporterStatus.ReadingZone
+          +            }
+          +            else -> ReporterStatus.RadioBusy
+          +        }
+          +    }
+          +
+          +    private fun forgetZone() {
+          +        memories.clear()
+          +        zone = NONE
+          +        nextSlot = 0
+          +    }
+          +
+          +    private fun ByteArray.byteAt(index: Int): Int = this[index].toInt() and 0xFF
+          +
+          +    private companion object {
+          +        const val COMMAND_FRAME = 6
+          +        const val NONE = 0xFF
+          +        const val REPLY_TIMEOUT_MS = 3_000L
+          +        const val MAX_MISSED_REPLIES = 2
+          +        const val SESSION_TIMEOUT_MS = 12_000L
+          +
+          +        /** Covers the largest Doppler shift of the ISS on 70 cm when only the centre channel is saved. */
+          +        const val MAX_OFFSET_HZ = 12_000L
+          +
+          +        const val STATUS_TRANSMITTING = 20
+          +        const val STATUS_TNC_MODE = 23
+          +        const val STATUS_REVISION = 57
+          +        const val STATUS_ZONE = 58
+          +        const val STATUS_SLOT = 59
+          +        const val STATUS_SIZE = 60
+          +        const val MEMORY_ROW_SIZE = 28
+          +
+          +        const val RESULT_OK = 0
+          +        const val RESULT_STALE = 2
+          +        const val RESULT_MEMORY_MODE_NEEDED = 3
+          +        const val RESULT_TNC_MODE_ON = 4
+          +    }
+          +}
+          PATCH_END
+          git apply --verbose /tmp/part9.patch
+
+      - name: Add D878 remote control tests
+        run: |
+          cat > /tmp/part10.patch <<'PATCH_END'
+          diff --git a/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt
+          new file mode 100644
+          index 00000000..cbe9b744
+          --- /dev/null
+          +++ b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt
+          @@ -0,0 +1,202 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Assert.assertTrue
+          +import org.junit.Test
+          +
+          +class D878SessionTest {
+          +
+          +    private val key = ByteArray(16) { (0xB8 + it).toByte() }
+          +    private val iss = listOf(437_810_000L, 437_805_000L, 437_800_000L, 437_795_000L, 437_790_000L)
+          +
+          +    /** Answers like the firmware does. Requests that change nothing on the radio are not recorded. */
+          +    private inner class Radio(var zones: Map<Int, List<Long>>) {
+          +        var zone = 0
+          +        var slot = 0
+          +        var isTncOn = false
+          +        var isMemoryMode = true
+          +        var isTransmitting = false
+          +        var isSilent = false
+          +        var isOpen = false
+          +        var firstChannelId = 0x1C0
+          +        val selected = mutableListOf<Int>()
+          +        var requests = 0
+          +        var beforeReply: (Char) -> Unit = {}
+          +        var now = 0L
+          +        private val outgoing = ArrayDeque<ByteArray>()
+          +        private val decoder = KissDecoder { _, body -> receive(body) }
+          +        val session = D878Session(key) { decoder.feed(it) }
+          +
+          +        fun tick(targetHz: Long) {
+          +            now += 1000
+          +            session.tick(now, targetHz)
+          +            while (outgoing.isNotEmpty()) session.onData(outgoing.removeFirst(), now)
+          +        }
+          +
+          +        private fun reply(vararg values: Int) {
+          +            val body = byteArrayOf('r'.code.toByte()) + values.map { it.toByte() }
+          +            KissDecoder.encode(6, body).toList().chunked(20).forEach { outgoing.addLast(it.toByteArray()) }
+          +        }
+          +
+          +        private fun number(value: Long, size: Int) = IntArray(size) { (value shr 8 * it).toInt() and 0xFF }
+          +
+          +        private fun receive(body: ByteArray) {
+          +            requests++
+          +            if (isSilent) return
+          +            val fields = body.drop(2).map { it.toInt() and 0xFF }
+          +            val command = body[1].toInt().toChar()
+          +            beforeReply(command)
+          +            if (command == 'L') {
+          +                isOpen = body.copyOfRange(2, body.size).contentEquals(key)
+          +                return reply('L'.code, if (isOpen) 1 else 0)
+          +            }
+          +            if (!isOpen) return
+          +            when (command) {
+          +                'S' -> reply(
+          +                    'S'.code, *IntArray(18), if (isTransmitting) 1 else 0, 0, 0xFF, if (isTncOn) 1 else 0,
+          +                    *IntArray(32), 0, 5, if (isMemoryMode) zone else 0xFF, if (isMemoryMode) slot else 0xFF, 1
+          +                )
+          +                'C' -> {
+          +                    val page = zones.getValue(fields[0]).withIndex().drop(fields[1]).take(2)
+          +                    val next = fields[1] + 2
+          +                    val isLast = next >= zones.getValue(fields[0]).size
+          +                    val rows = page.flatMap { (index, frequency) ->
+          +                        val row = listOf(index) + number(firstChannelId + index.toLong(), 2).toList() + 0 +
+          +                            number(frequency / 10, 4).toList() + List(20) { 0 }
+          +                        row
+          +                    }
+          +                    reply('C'.code, 0, fields[0], fields[1], if (isLast) 0xFF else next, page.size, *rows.toIntArray())
+          +                }
+          +                'M' -> {
+          +                    val isKnown = fields[2] + fields[3] * 256 == firstChannelId + fields[1]
+          +                    val result = if (isTncOn) 4 else if (!isMemoryMode) 3 else if (!isKnown) 2 else if (isTransmitting) 1 else 0
+          +                    if (result == 0) {
+          +                        zone = fields[0]
+          +                        slot = fields[1]
+          +                        selected += slot
+          +                    }
+          +                    reply('M'.code, result, *fields.toIntArray())
+          +                }
+          +            }
+          +        }
+          +    }
+          +
+          +    @Test
+          +    fun `radio steps through the memories as the frequency falls`() {
+          +        val radio = Radio(mapOf(0 to iss))
+          +        for (target in 437_810_300L downTo 437_789_700L step 100) radio.tick(target)
+          +        assertEquals(listOf(1, 2, 3, 4), radio.selected)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +    }
+          +
+          +    @Test
+          +    fun `memories in any order and with other channels around them`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L) + iss.reversed() + 438_000_000L))
+          +        radio.tick(437_809_000L)
+          +        assertEquals(listOf(5), radio.selected)
+          +    }
+          +
+          +    @Test
+          +    fun `zone chosen on the radio is followed and never changed`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L), 7 to iss))
+          +        repeat(3) { radio.tick(437_800_000L) }
+          +        assertEquals(ReporterStatus.NoMemory, radio.session.status)
+          +        assertTrue(radio.selected.isEmpty())
+          +        radio.zone = 7
+          +        radio.tick(437_800_000L)
+          +        assertEquals(listOf(2), radio.selected)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +    }
+          +
+          +    @Test
+          +    fun `zone changed while it is being read is left alone`() {
+          +        val radio = Radio(mapOf(0 to iss, 1 to listOf(146_700_000L)))
+          +        radio.beforeReply = { if (it == 'C') radio.zone = 1 }
+          +        repeat(3) { radio.tick(437_800_000L) }
+          +        assertEquals(1, radio.zone)
+          +        assertTrue(radio.selected.isEmpty())
+          +    }
+          +
+          +    @Test
+          +    fun `nothing is selected during a transmission`() {
+          +        val radio = Radio(mapOf(0 to iss))
+          +        radio.tick(437_810_000L)
+          +        radio.isTransmitting = true
+          +        radio.tick(437_804_000L)
+          +        assertEquals(ReporterStatus.RadioBusy, radio.session.status)
+          +        assertTrue(radio.selected.isEmpty())
+          +        radio.isTransmitting = false
+          +        radio.tick(437_804_000L)
+          +        assertEquals(listOf(1), radio.selected)
+          +    }
+          +
+          +    @Test
+          +    fun `radio settings that prevent selection are reported`() {
+          +        val radio = Radio(mapOf(0 to iss))
+          +        radio.isTncOn = true
+          +        radio.tick(437_800_000L)
+          +        assertEquals(ReporterStatus.TncModeOn, radio.session.status)
+          +        radio.isTncOn = false
+          +        radio.isMemoryMode = false
+          +        radio.tick(437_800_000L)
+          +        assertEquals(ReporterStatus.MemoryModeNeeded, radio.session.status)
+          +        radio.isMemoryMode = true
+          +        radio.tick(437_800_000L)
+          +        assertEquals(listOf(2), radio.selected)
+          +    }
+          +
+          +    @Test
+          +    fun `wrong code is not tried again`() {
+          +        val radio = Radio(mapOf(0 to iss))
+          +        val requests = mutableListOf<ByteArray>()
+          +        val session = D878Session(ByteArray(16)) { requests += it }
+          +        session.tick(1000, 437_800_000L)
+          +        session.onData(KissDecoder.encode(6, byteArrayOf('r'.code.toByte(), 'L'.code.toByte(), 0)), 1100)
+          +        repeat(20) { session.tick(2000L + it * 1000, 437_800_000L) }
+          +        assertEquals(ReporterStatus.WrongCode, session.status)
+          +        assertEquals(1, requests.size)
+          +        assertTrue(radio.selected.isEmpty())
+          +    }
+          +
+          +    @Test
+          +    fun `session is opened again after silence or a restart`() {
+          +        val radio = Radio(mapOf(0 to iss))
+          +        radio.tick(437_800_000L)
+          +        radio.isSilent = true
+          +        repeat(10) { radio.tick(437_795_000L) }
+          +        assertEquals(ReporterStatus.NoReply, radio.session.status)
+          +        radio.isSilent = false
+          +        radio.isOpen = false
+          +        repeat(4) { radio.tick(437_795_000L) }
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +        assertEquals(listOf(2, 3), radio.selected)
+          +    }
+          +
+          +    @Test
+          +    fun `edited zone is read again`() {
+          +        val radio = Radio(mapOf(0 to iss))
+          +        radio.tick(437_810_000L)
+          +        radio.firstChannelId += 50
+          +        repeat(3) { radio.tick(437_800_000L) }
+          +        assertEquals(listOf(2), radio.selected)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +    }
+          +}
+          PATCH_END
+          git apply --verbose /tmp/part10.patch
 
       - name: Build APK
         run: |
