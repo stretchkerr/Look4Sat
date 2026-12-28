@@ -1,5 +1,6 @@
 # Builds a test copy of Look4Sat with a two-station pass filter, a channel change alert and a
-# Bluetooth LE frequency output that can also select memories on an AnyTone D878 with d878-cfw.
+# Bluetooth LE frequency output that can also select and add memories on an AnyTone D878 with d878-cfw.
+# It can also move the radio to an arming channel for SO-50. The operator still has to press PTT.
 # The patch is applied only inside the build. The source files in this repository are not changed.
 name: channel-alert-apk
 
@@ -1080,9 +1081,62 @@ jobs:
           PATCH_END
           git apply --verbose /tmp/part4.patch
 
-      - name: Add Bluetooth LE settings model
+      - name: Add Bluetooth LE and memory planning model
         run: |
           cat > /tmp/part5.patch <<'PATCH_END'
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/RadioMemory.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/RadioMemory.kt
+          new file mode 100644
+          index 00000000..e33af1e5
+          --- /dev/null
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/RadioMemory.kt
+          @@ -0,0 +1,47 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain.model
+          +
+          +/** The zone selected on a radio, with its analogue memories. */
+          +data class RadioZone(val id: Int, val name: String, val memories: List<StoredMemory>)
+          +
+          +/** [transmitHz] is null until it has been read, and 0 for a memory that only receives. */
+          +data class StoredMemory(val receiveHz: Long, val transmitHz: Long? = null)
+          +
+          +/** An FM memory to add to a radio. It only receives when [transmitHz] is null. */
+          +data class RadioMemory(
+          +    val name: String,
+          +    val receiveHz: Long,
+          +    val transmitHz: Long?,
+          +    val toneHz: Double?,
+          +    val power: RadioPower
+          +)
+          +
+          +/** In the order the radio numbers them. */
+          +enum class RadioPower { Low, Medium, High, Turbo }
+          +
+          +enum class MemorySetupError {
+          +    RadioBusy, TncModeOn, ZoneChanged, FrequencyNotAllowed, ZoneFull, Unconfirmed, Refused
+          +}
+          +
+          +/** Progress of adding memories to a radio. */
+          +sealed interface MemorySetup {
+          +    data class Writing(val done: Int, val total: Int) : MemorySetup
+          +    data class Done(val count: Int) : MemorySetup
+          +    data class Failed(val error: MemorySetupError, val done: Int) : MemorySetup
+          +}
           diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
           index b472fb07..a3b4d55e 100644
           --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/Settings.kt
@@ -1113,14 +1167,148 @@ jobs:
            )
            
            data class OtherSettings(
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MemoryPlan.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MemoryPlan.kt
+          new file mode 100644
+          index 00000000..5479508e
+          --- /dev/null
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MemoryPlan.kt
+          @@ -0,0 +1,125 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain.predict
+          +
+          +import com.rtbishop.look4sat.core.domain.model.SatRadio
+          +import com.rtbishop.look4sat.core.domain.model.StoredMemory
+          +import kotlin.math.abs
+          +
+          +/** Leaves room for a space and the longest of the short labels. */
+          +const val MEMORY_PREFIX_LENGTH = 11
+          +const val MIN_TONE_HZ = 67.0
+          +const val MAX_TONE_HZ = 254.1
+          +
+          +private const val UHF_START_HZ = 300_000_000L
+          +private const val STEPS_EACH_SIDE = 2
+          +private const val MEMORY_NAME_LENGTH = 16
+          +private const val ISS_CATNUM = 25544
+          +private const val ISS_REPEATER_UPLINK_HZ = 145_990_000L
+          +private const val ISS_REPEATER_TONE_HZ = 67.0
+          +
+          +// One for every step, in the order of a pass
+          +private val stepLabels = listOf("AOS", "Approach", "Overhead", "Depart", "LOS")
+          +private val shortStepLabels = listOf("AOS", "App", "Ovhd", "Dep", "LOS")
+          +
+          +private val vhfBand = 136_000_000L..174_000_000L
+          +private val uhfBand = 400_000_000L..480_000_000L
+          +private val toneInText = Regex("""\b(?:CTCSS|PL\b|tone)\D{0,12}(\d{2,3}(?:\.\d)?)""", RegexOption.IGNORE_CASE)
+          +private val toneBeforeText = Regex("""(?<![\d.])(\d{2,3}(?:\.\d)?)\s*Hz\s*(?:CTCSS|PL|tone)""", RegexOption.IGNORE_CASE)
+          +private val nameInParentheses = Regex("""\(([A-Z]{2,5}-\d{1,3}[A-Z]?)\)""")
+          +
+          +/** [transmitHz] is null for a memory that only receives. */
+          +data class PlannedMemory(val name: String, val receiveHz: Long, val transmitHz: Long?)
+          +
+          +/**
+          + * True for a single FM channel that fixed memories can follow. When both directions are on UHF, each
+          + * would need its own steps, which takes more memories than are worth storing.
+          + */
+          +fun SatRadio.canPlanMemories(): Boolean {
+          +    val downlink = downlinkLow ?: return false
+          +    val isFm = downlinkMode?.trim()?.startsWith("FM", ignoreCase = true) == true
+          +    if (!isFm || downlinkHigh != null || uplinkHigh != null) return false
+          +    val uplink = uplinkLow
+          +    val isUplinkSteady = uplink == null || uplink in vhfBand
+          +    return downlink in uhfBand && isUplinkSteady || downlink in vhfBand && (isUplinkSteady || uplink in uhfBand)
+          +}
+          +
+          +/** True when the memories differ in their transmit frequency, as for a UHF uplink with a VHF downlink. */
+          +fun SatRadio.needsUplinkSteps(): Boolean = canPlanMemories() && uplinkLow.let { it != null && it in uhfBand }
+          +
+          +/**
+          + * The memories that cover the Doppler shift of any low orbit: about 10 kHz either way on UHF, listed
+          + * in the order they are used during a pass. The downlink falls and the uplink has to rise. On VHF the
+          + * shift is small enough for a fixed frequency.
+          + */
+          +fun SatRadio.planMemories(prefix: String): List<PlannedMemory> {
+          +    val downlink = downlinkLow?.takeIf { canPlanMemories() } ?: return emptyList()
+          +    val uplink = uplinkLow
+          +    val steps = STEPS_EACH_SIDE downTo -STEPS_EACH_SIDE
+          +    val names = stepNames(prefix)
+          +    return when {
+          +        uplink != null && needsUplinkSteps() -> steps.mapIndexed { index, step ->
+          +            PlannedMemory(names[index], downlink, uplink - step * CHANNEL_STEP_HZ)
+          +        }
+          +        downlink < UHF_START_HZ -> listOf(PlannedMemory(prefix, downlink, uplink))
+          +        else -> steps.mapIndexed { index, step ->
+          +            PlannedMemory(names[index], downlink + step * CHANNEL_STEP_HZ, uplink)
+          +        }
+          +    }
+          +}
+          +
+          +/** All five use the short labels when a full one would not fit. */
+          +private fun stepNames(prefix: String): List<String> {
+          +    val full = stepLabels.map { "$prefix $it" }
+          +    return if (full.all { it.length <= MEMORY_NAME_LENGTH }) full else shortStepLabels.map { "$prefix $it" }
+          +}
+          +
+          +/** True when one of the [existing] memories already serves this step in both directions. */
+          +fun PlannedMemory.isCoveredBy(existing: List<StoredMemory>): Boolean = existing.any {
+          +    val isTransmitMatching = transmitHz == null || isWithinStep(it.transmitHz, transmitHz)
+          +    isWithinStep(it.receiveHz, receiveHz) && isTransmitMatching
+          +}
+          +
+          +/** False while it is not yet known whether the [existing] memories have the uplinks of this plan. */
+          +fun List<PlannedMemory>.canCompareUplinks(existing: List<StoredMemory>): Boolean = none { planned ->
+          +    planned.transmitHz != null && existing.any { it.transmitHz == null && isWithinStep(it.receiveHz, planned.receiveHz) }
+          +}
+          +
+          +private fun isWithinStep(first: Long?, second: Long?): Boolean =
+          +    first != null && second != null && abs(first - second) < CHANNEL_STEP_HZ / 2
+          +
+          +/** The access tone, when the transmitter's description mentions one. */
+          +fun SatRadio.suggestedTone(): Double? {
+          +    if (uplinkLow == null) return null
+          +    if (catnum == ISS_CATNUM && uplinkLow == ISS_REPEATER_UPLINK_HZ) return ISS_REPEATER_TONE_HZ
+          +    val match = toneInText.find(info) ?: toneBeforeText.find(info) ?: return null
+          +    return parseTone(match.groupValues[1])
+          +}
+          +
+          +fun parseTone(text: String): Double? =
+          +    text.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it in MIN_TONE_HZ..MAX_TONE_HZ }
+          +
+          +/** A short name for a satellite, such as SO-50 for SAUDISAT 1C (SO-50) and ISS for ISS (ZARYA). */
+          +fun memoryPrefix(satelliteName: String): String {
+          +    val short = nameInParentheses.find(satelliteName)?.groupValues?.get(1)
+          +        ?: satelliteName.substringBefore('(')
+          +    return cleanMemoryPrefix(short).trim().ifEmpty { "SAT" }
+          +}
+          +
+          +/** Keeps what the radio can store, leaving room for the label of the step. */
+          +fun cleanMemoryPrefix(text: String): String = text.filter { it in ' '..'~' }.take(MEMORY_PREFIX_LENGTH)
           diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
-          index b8edf7f5..29254e0f 100644
+          index b8edf7f5..79a820bb 100644
           --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
           +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
-          @@ -17,7 +17,24 @@
+          @@ -17,7 +17,36 @@
             */
            package com.rtbishop.look4sat.core.domain.repository
            
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetup
+          +import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          +import com.rtbishop.look4sat.core.domain.model.RadioZone
           +import kotlinx.coroutines.flow.Flow
           +import kotlinx.coroutines.flow.emptyFlow
           +
@@ -1129,15 +1317,25 @@ jobs:
           +    Connecting, Connected, Sending, NoReply, WriteFailed, ChannelNotFound, Disconnected,
           +
           +    // Remote control of an AnyTone D878
-          +    SigningIn, WrongCode, Unsupported, TncModeOn, MemoryModeNeeded, ReadingZone, NoMemory, RadioBusy, Tuned
+          +    SigningIn, WrongCode, Unsupported, TncModeOn, MemoryModeNeeded, ReadingZone, NoMemory, NoUplinkMemory, Mismatch, RadioBusy,
+          +    ReceiveOnly, Tuned
           +}
           +
            interface IReporter {
                fun reportRotation(format: String, azimuth: Double, elevation: Double)
-               fun reportFrequency(format: String, frequency: Long)
+          -    fun reportFrequency(format: String, frequency: Long)
+          +    /** [uplink] is the Doppler corrected transmit frequency, when there is one. */
+          +    fun reportFrequency(format: String, frequency: Long, uplink: Long? = null)
           +
           +    /** Emits null while there is nothing to show. Outputs without delivery feedback emit nothing. */
           +    val status: Flow<ReporterStatus?> get() = emptyFlow()
+          +
+          +    /** The zone selected on a radio that can store memories, or null while it is not known. */
+          +    val radioZone: Flow<RadioZone?> get() = emptyFlow()
+          +    val memorySetup: Flow<MemorySetup?> get() = emptyFlow()
+          +
+          +    /** Adds [memories] to the end of the zone, which must still be the one selected on the radio. */
+          +    fun createMemories(zoneId: Int, memories: List<RadioMemory>) = Unit
           +
           +    /** Releases a connection that would otherwise keep the device busy. */
           +    fun close() = Unit
@@ -1224,6 +1422,12 @@ jobs:
           +    // The prefix is fixed by the firmware
           +    return MessageDigest.getInstance("SHA-256").digest("kerchunk:$value".toByteArray()).copyOf(RADIO_KEY_LENGTH)
           +}
+          PATCH_END
+          git apply --verbose /tmp/part5.patch
+
+      - name: Add planning tests
+        run: |
+          cat > /tmp/part6.patch <<'PATCH_END'
           diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/BleUuidTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/BleUuidTest.kt
           new file mode 100644
           index 00000000..b4e08279
@@ -1270,6 +1474,151 @@ jobs:
           +        listOf("", "FFE", "FFE12", "GGGG", "0000ffe1", "0000ffe1-0000-1000-8000").forEach {
           +            assertNull(parseBleUuid(it))
           +        }
+          +    }
+          +}
+          diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/MemoryPlanTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/MemoryPlanTest.kt
+          new file mode 100644
+          index 00000000..ede16d39
+          --- /dev/null
+          +++ b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/MemoryPlanTest.kt
+          @@ -0,0 +1,139 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.domain
+          +
+          +import com.rtbishop.look4sat.core.domain.model.SatRadio
+          +import com.rtbishop.look4sat.core.domain.model.StoredMemory
+          +import com.rtbishop.look4sat.core.domain.predict.PlannedMemory
+          +import com.rtbishop.look4sat.core.domain.predict.canCompareUplinks
+          +import com.rtbishop.look4sat.core.domain.predict.canPlanMemories
+          +import com.rtbishop.look4sat.core.domain.predict.isCoveredBy
+          +import com.rtbishop.look4sat.core.domain.predict.memoryPrefix
+          +import com.rtbishop.look4sat.core.domain.predict.needsUplinkSteps
+          +import com.rtbishop.look4sat.core.domain.predict.parseTone
+          +import com.rtbishop.look4sat.core.domain.predict.planMemories
+          +import com.rtbishop.look4sat.core.domain.predict.suggestedTone
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Assert.assertFalse
+          +import org.junit.Assert.assertTrue
+          +import org.junit.Test
+          +
+          +class MemoryPlanTest {
+          +
+          +    private val repeater = SatRadio(
+          +        uuid = "1", info = "Mode V/U FM Voice CTCSS 67.0 Hz", downlinkLow = 436_795_000L,
+          +        downlinkMode = "FM", uplinkLow = 145_850_000L, catnum = 27607
+          +    )
+          +
+          +    private val uplinkStepped = SatRadio(
+          +        uuid = "3", info = "Mode U/V FM CTCSS 141.3 Hz", downlinkLow = 145_900_000L,
+          +        downlinkMode = "FM", uplinkLow = 437_500_000L, catnum = 43678
+          +    )
+          +
+          +    @Test
+          +    fun `UHF downlink gets five memories from high to low`() {
+          +        val expected = listOf(436_805_000L, 436_800_000L, 436_795_000L, 436_790_000L, 436_785_000L)
+          +        val plan = repeater.planMemories("SO-50")
+          +        assertEquals(expected, plan.map { it.receiveHz })
+          +        val names = listOf("SO-50 AOS", "SO-50 Approach", "SO-50 Overhead", "SO-50 Depart", "SO-50 LOS")
+          +        assertEquals(names, plan.map { it.name })
+          +    }
+          +
+          +    @Test
+          +    fun `labels are shortened together when the satellite name is long`() {
+          +        fun names(prefix: String) = repeater.planMemories(prefix).map { it.name }
+          +        assertEquals("TEVEL21 Overhead", names("TEVEL21")[2])
+          +        val short = listOf("TEVEL2-1 AOS", "TEVEL2-1 App", "TEVEL2-1 Ovhd", "TEVEL2-1 Dep", "TEVEL2-1 LOS")
+          +        assertEquals(short, names("TEVEL2-1"))
+          +        assertTrue(names(memoryPrefix("A VERY LONG SATELLITE")).all { it.length <= 16 })
+          +    }
+          +
+          +    @Test
+          +    fun `VHF downlink gets one memory`() {
+          +        val voice = SatRadio(uuid = "2", downlinkLow = 145_800_000L, downlinkMode = "FM", uplinkLow = 144_490_000L)
+          +        assertEquals(listOf(PlannedMemory("ISS", 145_800_000L, 144_490_000L)), voice.planMemories("ISS"))
+          +    }
+          +
+          +    @Test
+          +    fun `transmitters that fixed memories cannot follow are left out`() {
+          +        assertTrue(repeater.copy(uplinkLow = null).canPlanMemories())
+          +        assertFalse(repeater.copy(downlinkMode = "USB").canPlanMemories())
+          +        assertFalse(repeater.copy(downlinkHigh = 436_900_000L).canPlanMemories())
+          +        assertFalse(repeater.copy(uplinkLow = 435_250_000L).canPlanMemories())
+          +        assertFalse(repeater.copy(downlinkLow = 2_401_000_000L).canPlanMemories())
+          +    }
+          +
+          +    @Test
+          +    fun `memories already in the zone are recognised`() {
+          +        val memory = PlannedMemory("ISS 1", 437_810_000L, 145_990_000L)
+          +        fun covers(vararg existing: Long) = memory.isCoveredBy(existing.map { StoredMemory(it, 145_990_000L) })
+          +        assertTrue(covers(146_700_000L, 437_810_000L))
+          +        assertFalse(covers(437_805_000L, 437_815_000L))
+          +        // The right downlink is not enough
+          +        assertFalse(memory.isCoveredBy(listOf(StoredMemory(437_810_000L, 437_810_000L), StoredMemory(437_810_000L, 0L))))
+          +        assertTrue(memory.copy(transmitHz = null).isCoveredBy(listOf(StoredMemory(437_810_000L))))
+          +    }
+          +
+          +    @Test
+          +    fun `UHF uplink gets five memories from low to high`() {
+          +        val plan = uplinkStepped.planMemories("PO-101")
+          +        val expected = listOf(437_490_000L, 437_495_000L, 437_500_000L, 437_505_000L, 437_510_000L)
+          +        assertEquals(expected, plan.map { it.transmitHz })
+          +        assertEquals(setOf(145_900_000L), plan.map { it.receiveHz }.toSet())
+          +        assertTrue(uplinkStepped.needsUplinkSteps())
+          +        assertFalse(repeater.needsUplinkSteps())
+          +        assertFalse(repeater.copy(uplinkLow = null).needsUplinkSteps())
+          +    }
+          +
+          +    @Test
+          +    fun `uplink steps are compared by their transmit frequency`() {
+          +        val plan = uplinkStepped.planMemories("PO-101")
+          +        val listenOnly = StoredMemory(145_900_000L, 0L)
+          +        val centre = StoredMemory(145_900_000L, 437_500_000L)
+          +        val missing = plan.filterNot { it.isCoveredBy(listOf(listenOnly, centre)) }
+          +        assertEquals(listOf("PO-101 AOS", "PO-101 Approach", "PO-101 Depart", "PO-101 LOS"), missing.map { it.name })
+          +        assertTrue(plan.canCompareUplinks(listOf(listenOnly, centre, StoredMemory(146_700_000L))))
+          +        assertFalse(plan.canCompareUplinks(listOf(centre, StoredMemory(145_900_000L))))
+          +    }
+          +
+          +    @Test
+          +    fun `tone is read from the description`() {
+          +        assertEquals(67.0, repeater.suggestedTone())
+          +        assertEquals(141.3, repeater.copy(info = "FM Voice (PL 141.3Hz)").suggestedTone())
+          +        assertEquals(88.5, repeater.copy(info = "Repeater 88.5 Hz CTCSS").suggestedTone())
+          +        assertEquals(null, repeater.copy(info = "1200 Hz tone").suggestedTone())
+          +        assertEquals(null, repeater.copy(info = "Mode U AFSK 1200").suggestedTone())
+          +        assertEquals(null, repeater.copy(uplinkLow = null).suggestedTone())
+          +        val iss = repeater.copy(info = "Mode V/U FM", uplinkLow = 145_990_000L, catnum = 25544)
+          +        assertEquals(67.0, iss.suggestedTone())
+          +    }
+          +
+          +    @Test
+          +    fun `tone must be one the radio accepts`() {
+          +        assertEquals(67.0, parseTone(" 67,0 "))
+          +        listOf("", "abc", "66.9", "254.2", "NaN").forEach { assertEquals(null, parseTone(it)) }
+          +    }
+          +
+          +    @Test
+          +    fun `names are short and printable`() {
+          +        assertEquals("ISS", memoryPrefix("ISS (ZARYA)"))
+          +        assertEquals("SO-50", memoryPrefix("SAUDISAT 1C (SO-50)"))
+          +        assertEquals("A VERY LONG", memoryPrefix("A VERY LONG SATELLITE"))
+          +        assertEquals("SAT", memoryPrefix("\u041C\u0418\u0420"))
           +    }
           +}
           diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/RadioCodeTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/RadioCodeTest.kt
@@ -1322,17 +1671,17 @@ jobs:
           +    }
           +}
           PATCH_END
-          git apply --verbose /tmp/part5.patch
+          git apply --verbose /tmp/part6.patch
 
-      - name: Add Bluetooth LE link
+      - name: Add Bluetooth LE link (1 of 2)
         run: |
-          cat > /tmp/part6.patch <<'PATCH_END'
+          cat > /tmp/part7.patch <<'PATCH_END'
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
           new file mode 100644
-          index 00000000..add2c9d1
+          index 00000000..23039c3c
           --- /dev/null
           +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
-          @@ -0,0 +1,294 @@
+          @@ -0,0 +1,321 @@
           +/*
           + * Look4Sat. Amateur radio satellite tracker and pass predictor.
           + * Copyright (C) 2019-2026 Arty Bishop and contributors.
@@ -1367,6 +1716,9 @@ jobs:
           +import android.os.SystemClock
           +import android.util.Log
           +import com.rtbishop.look4sat.core.domain.model.BluetoothLeSettings
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetup
+          +import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          +import com.rtbishop.look4sat.core.domain.model.RadioZone
           +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
           +import com.rtbishop.look4sat.core.domain.utility.parseBleUuid
           +import com.rtbishop.look4sat.core.domain.utility.radioCodeToKey
@@ -1401,8 +1753,14 @@ jobs:
           +    private val _status = MutableStateFlow<ReporterStatus?>(null)
           +    val status: StateFlow<ReporterStatus?> = _status
           +
-          +    /** Sends [text], or keeps the radio on [frequencyHz] when it is under remote control. */
-          +    fun send(text: String, frequencyHz: Long) {
+          +    private val _radioZone = MutableStateFlow<RadioZone?>(null)
+          +    val radioZone: StateFlow<RadioZone?> = _radioZone
+          +
+          +    private val _memorySetup = MutableStateFlow<MemorySetup?>(null)
+          +    val memorySetup: StateFlow<MemorySetup?> = _memorySetup
+          +
+          +    /** Sends [text], or keeps the radio on [frequencyHz] and [uplinkHz] when it is under remote control. */
+          +    fun send(text: String, frequencyHz: Long, uplinkHz: Long? = null) {
           +        synchronized(lock) {
           +            // A missing channel will not appear by itself, so there is no point in connecting again
           +            if (isClosed || _status.value == ReporterStatus.ChannelNotFound) return
@@ -1418,14 +1776,22 @@ jobs:
           +                gatt == null -> connect()
           +                session == null -> writeNext()
           +                characteristic != null -> {
-          +                    session.tick(now, frequencyHz)
-          +                    _status.value = session.status
+          +                    session.tick(now, frequencyHz, uplinkHz)
+          +                    publish(session)
           +                }
           +            }
           +            // Android may take many seconds to report a device that went out of range
           +            writeStartedMs?.let {
           +                if (now - it >= REPLY_TIMEOUT_MS) _status.value = ReporterStatus.NoReply
           +            }
+          +        }
+          +    }
+          +
+          +    fun createMemories(zoneId: Int, memories: List<RadioMemory>) {
+          +        synchronized(lock) {
+          +            if (session == null || characteristic == null) return
+          +            session.createMemories(zoneId, memories)
+          +            publish(session)
           +        }
           +    }
           +
@@ -1507,6 +1873,16 @@ jobs:
           +        foundCharacteristic = null
           +        writeStartedMs = null
           +        outbox.clear()
+          +        session?.let {
+          +            it.reset()
+          +            publish(it)
+          +        }
+          +    }
+          +
+          +    private fun publish(session: D878Session) {
+          +        _status.value = session.status
+          +        _radioZone.value = session.radioZone
+          +        _memorySetup.value = session.memorySetup
           +    }
           +
           +    // Called on a system thread. Events from a connection that was already released are ignored.
@@ -1587,14 +1963,14 @@ jobs:
           +        } else {
           +            // The first request waits for the next frequency, because the module can lose an earlier one
           +            session.reset()
-          +            _status.value = session.status
+          +            publish(session)
           +        }
           +    }
           +
           +    private fun onReply(value: ByteArray) {
           +        val session = session ?: return
           +        session.onData(value, SystemClock.elapsedRealtime())
-          +        _status.value = session.status
+          +        publish(session)
           +    }
           +
           +    /** False when there will be no callback to wait for. */
@@ -1628,12 +2004,16 @@ jobs:
           +    }
           +}
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
-          index 17721c81..f0a167a3 100644
+          index 17721c81..d66eff67 100644
           --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
           +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
-          @@ -21,7 +21,10 @@ import android.bluetooth.BluetoothManager
+          @@ -20,8 +20,14 @@ package com.rtbishop.look4sat.core.data.framework
+           import android.bluetooth.BluetoothManager
            import android.bluetooth.BluetoothSocket
            import android.util.Log
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetup
+          +import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          +import com.rtbishop.look4sat.core.domain.model.RadioZone
            import com.rtbishop.look4sat.core.domain.repository.IReporter
           +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
            import kotlinx.coroutines.CoroutineScope
@@ -1642,7 +2022,7 @@ jobs:
            import kotlinx.coroutines.launch
            import kotlinx.coroutines.sync.Mutex
            import kotlinx.coroutines.sync.withLock
-          @@ -32,9 +35,13 @@ class BluetoothReporter(
+          @@ -32,9 +38,15 @@ class BluetoothReporter(
                private val bluetoothManager: BluetoothManager,
                private val reporterScope: CoroutineScope,
                private val rotatorDeviceId: String,
@@ -1653,13 +2033,18 @@ jobs:
            ) : IReporter {
            
           +    override val status: Flow<ReporterStatus?> = frequencyLink?.status ?: emptyFlow()
+          +    override val radioZone: Flow<RadioZone?> = frequencyLink?.radioZone ?: emptyFlow()
+          +    override val memorySetup: Flow<MemorySetup?> = frequencyLink?.memorySetup ?: emptyFlow()
           +
                private val tag = "BTReporter"
                private val sppId: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
                private val writeMutex = Mutex()
-          @@ -64,15 +71,23 @@ class BluetoothReporter(
+          @@ -62,17 +74,29 @@ class BluetoothReporter(
+                   }
+               }
            
-               override fun reportFrequency(format: String, frequency: Long) {
+          -    override fun reportFrequency(format: String, frequency: Long) {
+          +    override fun reportFrequency(format: String, frequency: Long, uplink: Long?) {
                    reporterScope.launch {
           -            ensureFrequencyConnected()
           -            if (!frequencyConnected) return@launch
@@ -1667,7 +2052,7 @@ jobs:
                            .replace($$"$FREQ", frequency.toString())
                            .unescapeControlChars()
           +            if (frequencyLink != null) {
-          +                frequencyLink.send(command, frequency)
+          +                frequencyLink.send(command, frequency, uplink)
           +                return@launch
           +            }
           +            ensureFrequencyConnected()
@@ -1676,6 +2061,10 @@ jobs:
                    }
                }
            
+          +    override fun createMemories(zoneId: Int, memories: List<RadioMemory>) {
+          +        reporterScope.launch { frequencyLink?.createMemories(zoneId, memories) }
+          +    }
+          +
           +    override fun close() {
           +        frequencyLink?.close()
           +    }
@@ -1683,12 +2072,30 @@ jobs:
                private fun ensureRotatorConnected() {
                    if (rotatorConnected || rotatorConnecting || rotatorDeviceId.isBlank()) return
                    reporterScope.launch {
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/NetworkReporter.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/NetworkReporter.kt
+          index 50143f68..812d38ae 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/NetworkReporter.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/NetworkReporter.kt
+          @@ -71,7 +71,7 @@ class NetworkReporter(
+                   }
+               }
+           
+          -    override fun reportFrequency(format: String, frequency: Long) {
+          +    override fun reportFrequency(format: String, frequency: Long, uplink: Long?) {
+                   val clampedOffset = frequencyOffsetHz.coerceIn(
+                       Constants.FREQ_OFFSET_MIN_HZ,
           PATCH_END
-          git apply --verbose /tmp/part6.patch
 
-      - name: Add Bluetooth LE storage and tests
+      - name: Add Bluetooth LE link (2 of 2)
         run: |
-          cat > /tmp/part7.patch <<'PATCH_END'
+          cat >> /tmp/part7.patch <<'PATCH_END'
+                       Constants.FREQ_OFFSET_MAX_HZ
+          PATCH_END
+          git apply --verbose /tmp/part7.patch
+
+      - name: Add Bluetooth LE storage and packets
+        run: |
+          cat > /tmp/part8.patch <<'PATCH_END'
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleOutbox.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleOutbox.kt
           new file mode 100644
           index 00000000..cd963343
@@ -2067,190 +2474,11 @@ jobs:
           +    }
           +}
           PATCH_END
-          git apply --verbose /tmp/part7.patch
+          git apply --verbose /tmp/part8.patch
 
-      - name: Add Bluetooth LE screens
+      - name: Add Bluetooth LE settings screen
         run: |
-          cat > /tmp/part8.patch <<'PATCH_END'
-          diff --git a/core/presentation/src/main/res/values/strings.xml b/core/presentation/src/main/res/values/strings.xml
-          index 326069c0..d3762bae 100644
-          --- a/core/presentation/src/main/res/values/strings.xml
-          +++ b/core/presentation/src/main/res/values/strings.xml
-          @@ -142,6 +142,22 @@
-               <string name="radar_cue_vibrate">Alert: vibrate</string>
-               <string name="radar_cue_beep">Alert: vibrate + beep</string>
-               <string name="radar_cue_silent">Alert: off</string>
-          +    <string name="radar_le_connecting">Bluetooth LE: connecting</string>
-          +    <string name="radar_le_connected">Bluetooth LE: connected</string>
-          +    <string name="radar_le_sending">Bluetooth LE: sending frequency</string>
-          +    <string name="radar_le_no_reply">Bluetooth LE: connected, but no reply</string>
-          +    <string name="radar_le_write_failed">Bluetooth LE: connected, but the device refused the data</string>
-          +    <string name="radar_le_not_found">Bluetooth LE: check the service and characteristic</string>
-          +    <string name="radar_le_disconnected">Bluetooth LE: not connected, retrying</string>
-          +    <string name="radar_le_signing_in">Bluetooth LE: signing in to the radio</string>
-          +    <string name="radar_le_wrong_code">Bluetooth LE: the radio code doesn\'t match</string>
-          +    <string name="radar_le_unsupported">Bluetooth LE: this firmware can\'t select memories</string>
-          +    <string name="radar_le_tnc_mode">Bluetooth LE: turn off TNC Mode on the radio</string>
-          +    <string name="radar_le_memory_mode">Bluetooth LE: switch the radio to memory mode</string>
-          +    <string name="radar_le_reading_zone">Bluetooth LE: reading the selected zone</string>
-          +    <string name="radar_le_no_memory">Bluetooth LE: no memory near this frequency in the selected zone</string>
-          +    <string name="radar_le_radio_busy">Bluetooth LE: radio busy, waiting</string>
-          +    <string name="radar_le_tuned">Bluetooth LE: radio is on the nearest memory</string>
-               <string name="radar_doppler_tx_hint">Enter TX freq (MHz)</string>
-               <string name="radar_doppler_rx_hint">Enter RX freq (MHz)</string>
-               <string name="radar_doppler_offset_hint">Offset (kHz)</string>
-          @@ -272,6 +288,10 @@
-               <string name="prefs_bt_frequency_switch">Enable frequency output</string>
-               <string name="prefs_bt_frequency_device_hint">Device ID</string>
-               <string name="prefs_bt_frequency_output_hint">Format</string>
-          +    <string name="prefs_bt_le_switch">Use Bluetooth LE for frequency</string>
-          +    <string name="prefs_bt_le_service_hint">Service</string>
-          +    <string name="prefs_bt_le_characteristic_hint">Characteristic</string>
-          +    <string name="prefs_bt_le_radio_code_hint">D878 radio code (optional)</string>
-               <string name="prefs_bt_perm_error">Check your bluetooth permission</string>
-               <string name="prefs_net_perm_error">Check your network permission</string>
-           
-          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
-          index 18a1f626..51f07c08 100644
-          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
-          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
-          @@ -28,6 +28,7 @@ import androidx.compose.animation.core.animateFloat
-           import androidx.compose.animation.core.infiniteRepeatable
-           import androidx.compose.animation.core.rememberInfiniteTransition
-           import androidx.compose.animation.core.tween
-          +import androidx.compose.foundation.background
-           import androidx.compose.foundation.border
-           import androidx.compose.foundation.layout.Arrangement
-           import androidx.compose.foundation.layout.Box
-          @@ -39,8 +40,10 @@ import androidx.compose.foundation.layout.fillMaxSize
-           import androidx.compose.foundation.layout.fillMaxWidth
-           import androidx.compose.foundation.layout.navigationBars
-           import androidx.compose.foundation.layout.padding
-          +import androidx.compose.foundation.layout.size
-           import androidx.compose.foundation.pager.HorizontalPager
-           import androidx.compose.foundation.pager.rememberPagerState
-          +import androidx.compose.foundation.shape.CircleShape
-           import androidx.compose.material3.ElevatedCard
-           import androidx.compose.material3.MaterialTheme
-           import androidx.compose.material3.PrimaryTabRow
-          @@ -53,6 +56,8 @@ import androidx.compose.runtime.remember
-           import androidx.compose.runtime.rememberCoroutineScope
-           import androidx.compose.ui.Alignment
-           import androidx.compose.ui.Modifier
-          +import androidx.compose.ui.draw.clip
-          +import androidx.compose.ui.graphics.Color
-           import androidx.compose.ui.keepScreenOn
-           import androidx.compose.ui.platform.LocalContext
-           import androidx.compose.ui.res.stringResource
-          @@ -64,6 +69,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
-           import androidx.lifecycle.viewmodel.compose.viewModel
-           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
-           import com.rtbishop.look4sat.core.domain.repository.IContainerProvider
-          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
-           import com.rtbishop.look4sat.core.domain.utility.DopplerFrequencyCalculator
-           import com.rtbishop.look4sat.core.domain.utility.toDegrees
-           import com.rtbishop.look4sat.core.presentation.EmptyListCard
-          @@ -176,6 +182,7 @@ private fun RadarScreen(
-                       val now by timeNow.collectAsStateWithLifecycle()
-                       ChannelCueCard(cue, uiState.transceivers.selectedUuid, now)
-                   }
-          +        uiState.bluetoothStatus?.let { BluetoothStatusCard(it) }
-                   if (isVertical) {
-                       RadarCard(uiState, Modifier.weight(1f))
-                       PagerCard(uiState, onAction, requestMicPermission, requestSaveImage, Modifier.weight(1f))
-          @@ -188,6 +195,44 @@ private fun RadarScreen(
-               }
-           }
-           
-          +@Composable
-          +private fun BluetoothStatusCard(status: ReporterStatus) {
-          +    val textId = when (status) {
-          +        ReporterStatus.Connecting -> R.string.radar_le_connecting
-          +        ReporterStatus.Connected -> R.string.radar_le_connected
-          +        ReporterStatus.Sending -> R.string.radar_le_sending
-          +        ReporterStatus.NoReply -> R.string.radar_le_no_reply
-          +        ReporterStatus.WriteFailed -> R.string.radar_le_write_failed
-          +        ReporterStatus.ChannelNotFound -> R.string.radar_le_not_found
-          +        ReporterStatus.Disconnected -> R.string.radar_le_disconnected
-          +        ReporterStatus.SigningIn -> R.string.radar_le_signing_in
-          +        ReporterStatus.WrongCode -> R.string.radar_le_wrong_code
-          +        ReporterStatus.Unsupported -> R.string.radar_le_unsupported
-          +        ReporterStatus.TncModeOn -> R.string.radar_le_tnc_mode
-          +        ReporterStatus.MemoryModeNeeded -> R.string.radar_le_memory_mode
-          +        ReporterStatus.ReadingZone -> R.string.radar_le_reading_zone
-          +        ReporterStatus.NoMemory -> R.string.radar_le_no_memory
-          +        ReporterStatus.RadioBusy -> R.string.radar_le_radio_busy
-          +        ReporterStatus.Tuned -> R.string.radar_le_tuned
-          +    }
-          +    val dotColor = when (status) {
-          +        ReporterStatus.Connected, ReporterStatus.Sending, ReporterStatus.Tuned -> Color(0xFF4CAF50)
-          +        ReporterStatus.Disconnected, ReporterStatus.WriteFailed, ReporterStatus.ChannelNotFound,
-          +        ReporterStatus.WrongCode, ReporterStatus.Unsupported -> Color(0xFFE57373)
-          +        else -> Color(0xFFFFB000)
-          +    }
-          +    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-          +        Row(
-          +            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          +            verticalAlignment = Alignment.CenterVertically,
-          +            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-          +        ) {
-          +            Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
-          +            Text(text = stringResource(textId), fontSize = 14.sp)
-          +        }
-          +    }
-          +}
-          +
-           @Composable
-           private fun PagerCard(
-               uiState: RadarState,
-          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
-          index 122b0732..3bd88618 100644
-          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
-          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
-          @@ -22,6 +22,7 @@ import com.rtbishop.look4sat.core.domain.predict.CelestialComputer
-           import com.rtbishop.look4sat.core.domain.predict.ChannelCue
-           import com.rtbishop.look4sat.core.domain.predict.OrbitalPass
-           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
-          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
-           import com.rtbishop.look4sat.core.domain.sstv.SstvFrame
-           import com.rtbishop.look4sat.core.domain.sstv.SstvQualityMetrics
-           
-          @@ -67,7 +68,8 @@ data class RadarState(
-               val transceivers: TransceiverSubState = TransceiverSubState(),
-               val radioControl: RadioControlSubState = RadioControlSubState(),
-               val sstv: SstvSubState = SstvSubState(),
-          -    val calculatorOffsetKHz: String = ""
-          +    val calculatorOffsetKHz: String = "",
-          +    val bluetoothStatus: ReporterStatus? = null
-           )
-           
-           enum class SstvStatus { Idle, Recording }
-          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
-          index f27ec293..f9592a38 100644
-          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
-          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
-          @@ -113,6 +113,13 @@ class RadarViewModel(
-                   collectStationPositionChanges()
-                   collectPassAndStartTickLoop()
-                   collectRadioTrackingState()
-          +        collectBluetoothStatus()
-          +    }
-          +
-          +    private fun collectBluetoothStatus() {
-          +        viewModelScope.launch {
-          +            bluetoothReporter.status.collect { status -> _uiState.update { it.copy(bluetoothStatus = status) } }
-          +        }
-               }
-           
-               // Starts sensor collection if not already running.
-          @@ -313,6 +320,7 @@ class RadarViewModel(
-           
-               override fun onCleared() {
-                   stopSensorCollection()
-          +        bluetoothReporter.close()
-               }
-           
-               fun onAction(action: RadarAction) {
+          cat > /tmp/part9.patch <<'PATCH_END'
           diff --git a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt b/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
           index 9f524a7d..58269fac 100644
           --- a/feature/settings/src/main/java/com/rtbishop/look4sat/feature/settings/SettingsDialog.kt
@@ -2434,17 +2662,540 @@ jobs:
                                )
                            )
           PATCH_END
-          git apply --verbose /tmp/part8.patch
+          git apply --verbose /tmp/part9.patch
 
-      - name: Add D878 remote control
+      - name: Add Radar screen status
         run: |
-          cat > /tmp/part9.patch <<'PATCH_END'
+          cat > /tmp/part10.patch <<'PATCH_END'
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          index 18a1f626..2e3334be 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          @@ -28,6 +28,7 @@ import androidx.compose.animation.core.animateFloat
+           import androidx.compose.animation.core.infiniteRepeatable
+           import androidx.compose.animation.core.rememberInfiniteTransition
+           import androidx.compose.animation.core.tween
+          +import androidx.compose.foundation.background
+           import androidx.compose.foundation.border
+           import androidx.compose.foundation.layout.Arrangement
+           import androidx.compose.foundation.layout.Box
+          @@ -39,8 +40,10 @@ import androidx.compose.foundation.layout.fillMaxSize
+           import androidx.compose.foundation.layout.fillMaxWidth
+           import androidx.compose.foundation.layout.navigationBars
+           import androidx.compose.foundation.layout.padding
+          +import androidx.compose.foundation.layout.size
+           import androidx.compose.foundation.pager.HorizontalPager
+           import androidx.compose.foundation.pager.rememberPagerState
+          +import androidx.compose.foundation.shape.CircleShape
+           import androidx.compose.material3.ElevatedCard
+           import androidx.compose.material3.MaterialTheme
+           import androidx.compose.material3.PrimaryTabRow
+          @@ -49,10 +52,16 @@ import androidx.compose.material3.Text
+           import androidx.compose.runtime.Composable
+           import androidx.compose.runtime.LaunchedEffect
+           import androidx.compose.runtime.getValue
+          +import androidx.compose.runtime.key
+          +import androidx.compose.runtime.mutableStateOf
+           import androidx.compose.runtime.remember
+           import androidx.compose.runtime.rememberCoroutineScope
+          +import androidx.compose.runtime.saveable.rememberSaveable
+          +import androidx.compose.runtime.setValue
+           import androidx.compose.ui.Alignment
+           import androidx.compose.ui.Modifier
+          +import androidx.compose.ui.draw.clip
+          +import androidx.compose.ui.graphics.Color
+           import androidx.compose.ui.keepScreenOn
+           import androidx.compose.ui.platform.LocalContext
+           import androidx.compose.ui.res.stringResource
+          @@ -62,10 +71,17 @@ import androidx.compose.ui.unit.sp
+           import androidx.core.content.ContextCompat
+           import androidx.lifecycle.compose.collectAsStateWithLifecycle
+           import androidx.lifecycle.viewmodel.compose.viewModel
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetup
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetupError
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
+          +import com.rtbishop.look4sat.core.domain.predict.canCompareUplinks
+          +import com.rtbishop.look4sat.core.domain.predict.canPlanMemories
+          +import com.rtbishop.look4sat.core.domain.predict.planMemories
+           import com.rtbishop.look4sat.core.domain.repository.IContainerProvider
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+           import com.rtbishop.look4sat.core.domain.utility.DopplerFrequencyCalculator
+           import com.rtbishop.look4sat.core.domain.utility.toDegrees
+          +import com.rtbishop.look4sat.core.presentation.CardButton
+           import com.rtbishop.look4sat.core.presentation.EmptyListCard
+           import com.rtbishop.look4sat.core.presentation.IconCard
+           import com.rtbishop.look4sat.core.presentation.NextPassRow
+          @@ -176,6 +192,30 @@ private fun RadarScreen(
+                       val now by timeNow.collectAsStateWithLifecycle()
+                       ChannelCueCard(cue, uiState.transceivers.selectedUuid, now)
+                   }
+          +        val plannedRadio = uiState.transceivers.selectedRadio?.takeIf { it.canPlanMemories() }
+          +        val radioZone = uiState.radioZone
+          +        val isZoneReady = plannedRadio != null && radioZone != null &&
+          +            plannedRadio.planMemories("").canCompareUplinks(radioZone.memories)
+          +        val canAddMemories = isZoneReady && uiState.memorySetup !is MemorySetup.Writing
+          +        var isMemorySetupOpen by rememberSaveable { mutableStateOf(false) }
+          +        uiState.bluetoothStatus?.let { status ->
+          +            BluetoothStatusCard(status, uiState.memorySetup, canAddMemories) { isMemorySetupOpen = true }
+          +        }
+          +        if (isMemorySetupOpen && canAddMemories && plannedRadio != null && radioZone != null) {
+          +            // A different zone or transceiver starts over with its own suggestions
+          +            key(radioZone.id, plannedRadio.uuid) {
+          +                MemorySetupDialog(
+          +                    satelliteName = upcomingPass.name,
+          +                    radio = plannedRadio,
+          +                    zone = radioZone,
+          +                    onCreate = { memories ->
+          +                        isMemorySetupOpen = false
+          +                        onAction(RadarAction.CreateMemories(radioZone.id, memories))
+          +                    },
+          +                    onDismiss = { isMemorySetupOpen = false }
+          +                )
+          +            }
+          +        }
+                   if (isVertical) {
+                       RadarCard(uiState, Modifier.weight(1f))
+                       PagerCard(uiState, onAction, requestMicPermission, requestSaveImage, Modifier.weight(1f))
+          @@ -188,6 +228,77 @@ private fun RadarScreen(
+               }
+           }
+           
+          +@Composable
+          +private fun BluetoothStatusCard(
+          +    status: ReporterStatus,
+          +    setup: MemorySetup?,
+          +    canAddMemories: Boolean,
+          +    onAddMemories: () -> Unit
+          +) {
+          +    val textId = when (status) {
+          +        ReporterStatus.Connecting -> R.string.radar_le_connecting
+          +        ReporterStatus.Connected -> R.string.radar_le_connected
+          +        ReporterStatus.Sending -> R.string.radar_le_sending
+          +        ReporterStatus.NoReply -> R.string.radar_le_no_reply
+          +        ReporterStatus.WriteFailed -> R.string.radar_le_write_failed
+          +        ReporterStatus.ChannelNotFound -> R.string.radar_le_not_found
+          +        ReporterStatus.Disconnected -> R.string.radar_le_disconnected
+          +        ReporterStatus.SigningIn -> R.string.radar_le_signing_in
+          +        ReporterStatus.WrongCode -> R.string.radar_le_wrong_code
+          +        ReporterStatus.Unsupported -> R.string.radar_le_unsupported
+          +        ReporterStatus.TncModeOn -> R.string.radar_le_tnc_mode
+          +        ReporterStatus.MemoryModeNeeded -> R.string.radar_le_memory_mode
+          +        ReporterStatus.ReadingZone -> R.string.radar_le_reading_zone
+          +        ReporterStatus.NoMemory -> R.string.radar_le_no_memory
+          +        ReporterStatus.NoUplinkMemory -> R.string.radar_le_no_uplink
+          +        ReporterStatus.Mismatch -> R.string.radar_le_mismatch
+          +        ReporterStatus.ReceiveOnly -> R.string.radar_le_receive_only
+          +        ReporterStatus.RadioBusy -> R.string.radar_le_radio_busy
+          +        ReporterStatus.Tuned -> R.string.radar_le_tuned
+          +    }
+          +    val dotColor = when (status) {
+          +        ReporterStatus.Connected, ReporterStatus.Sending, ReporterStatus.Tuned -> Color(0xFF4CAF50)
+          +        ReporterStatus.Disconnected, ReporterStatus.WriteFailed, ReporterStatus.ChannelNotFound,
+          +        ReporterStatus.WrongCode, ReporterStatus.Unsupported, ReporterStatus.NoUplinkMemory,
+          +        ReporterStatus.Mismatch -> Color(0xFFE57373)
+          +        else -> Color(0xFFFFB000)
+          +    }
+          +    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+          +        Row(
+          +            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          +            verticalAlignment = Alignment.CenterVertically,
+          +            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+          +        ) {
+          +            Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
+          +            Column(modifier = Modifier.weight(1f)) {
+          +                Text(text = stringResource(textId), fontSize = 14.sp)
+          +                setup?.let { Text(text = memorySetupText(it), fontSize = 14.sp) }
+          +            }
+          +            if (canAddMemories) {
+          +                CardButton(onClick = onAddMemories, text = stringResource(R.string.radar_mem_button))
+          +            }
+          +        }
+          +    }
+          +}
+          +
+          +@Composable
+          +private fun memorySetupText(setup: MemorySetup): String = when (setup) {
+          +    is MemorySetup.Writing -> stringResource(R.string.radar_mem_writing, setup.done + 1, setup.total)
+          +    is MemorySetup.Done -> stringResource(R.string.radar_mem_done, setup.count)
+          +    is MemorySetup.Failed -> {
+          +        val reason = when (setup.error) {
+          +            MemorySetupError.RadioBusy -> R.string.radar_mem_error_busy
+          +            MemorySetupError.TncModeOn -> R.string.radar_mem_error_tnc_mode
+          +            MemorySetupError.ZoneChanged -> R.string.radar_mem_error_zone
+          +            MemorySetupError.FrequencyNotAllowed -> R.string.radar_mem_error_frequency
+          +            MemorySetupError.ZoneFull -> R.string.radar_mem_error_full
+          +            MemorySetupError.Unconfirmed -> R.string.radar_mem_error_unconfirmed
+          +            MemorySetupError.Refused -> R.string.radar_mem_error_refused
+          +        }
+          +        stringResource(R.string.radar_mem_failed, setup.done, stringResource(reason))
+          +    }
+          +}
+          +
+           @Composable
+           private fun PagerCard(
+               uiState: RadarState,
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          index 122b0732..bac1942f 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          @@ -17,11 +17,15 @@
+            */
+           package com.rtbishop.look4sat.feature.radar
+           
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetup
+          +import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          +import com.rtbishop.look4sat.core.domain.model.RadioZone
+           import com.rtbishop.look4sat.core.domain.model.SatRadio
+           import com.rtbishop.look4sat.core.domain.predict.CelestialComputer
+           import com.rtbishop.look4sat.core.domain.predict.ChannelCue
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPass
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
+          +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+           import com.rtbishop.look4sat.core.domain.sstv.SstvFrame
+           import com.rtbishop.look4sat.core.domain.sstv.SstvQualityMetrics
+           
+          @@ -49,6 +53,8 @@ data class TransceiverSubState(
+               val selectedFrequency: Long? = null,
+               /** Set only for an FM downlink that needs channel changes during the pass. */
+               val channelCue: ChannelCue? = null,
+          +    /** The selected transceiver without Doppler correction. */
+          +    val selectedRadio: SatRadio? = null,
+           )
+           
+           data class RadarState(
+          @@ -67,7 +73,10 @@ data class RadarState(
+               val transceivers: TransceiverSubState = TransceiverSubState(),
+               val radioControl: RadioControlSubState = RadioControlSubState(),
+               val sstv: SstvSubState = SstvSubState(),
+          -    val calculatorOffsetKHz: String = ""
+          +    val calculatorOffsetKHz: String = "",
+          +    val bluetoothStatus: ReporterStatus? = null,
+          +    val radioZone: RadioZone? = null,
+          +    val memorySetup: MemorySetup? = null
+           )
+           
+           enum class SstvStatus { Idle, Recording }
+          @@ -85,6 +94,7 @@ data class SstvSubState(
+           sealed interface RadarAction {
+               data class AddToCalendar(val name: String, val aosTime: Long, val losTime: Long) : RadarAction
+               data class SelectTransmitter(val uuid: String) : RadarAction
+          +    data class CreateMemories(val zoneId: Int, val memories: List<RadioMemory>) : RadarAction
+           
+               // Radio control actions
+               data class SetTxFrequency(val frequencyHz: Long) : RadarAction
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          index f27ec293..9bab3496 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          @@ -113,6 +113,19 @@ class RadarViewModel(
+                   collectStationPositionChanges()
+                   collectPassAndStartTickLoop()
+                   collectRadioTrackingState()
+          +        collectBluetoothStatus()
+          +    }
+          +
+          +    private fun collectBluetoothStatus() {
+          +        viewModelScope.launch {
+          +            bluetoothReporter.status.collect { status -> _uiState.update { it.copy(bluetoothStatus = status) } }
+          +        }
+          +        viewModelScope.launch {
+          +            bluetoothReporter.radioZone.collect { zone -> _uiState.update { it.copy(radioZone = zone) } }
+          +        }
+          +        viewModelScope.launch {
+          +            bluetoothReporter.memorySetup.collect { setup -> _uiState.update { it.copy(memorySetup = setup) } }
+          +        }
+               }
+           
+               // Starts sensor collection if not already running.
+          @@ -250,7 +263,8 @@ class RadarViewModel(
+                   _uiState.update { state ->
+                       // The selection may have changed while the plan was being computed
+                       val current = state.transceivers.takeIf { it.selectedUuid == selectedUuid } ?: return@update state
+          -            state.copy(transceivers = current.copy(channelCue = cue))
+          +            val selectedRadio = radios.find { it.uuid == selectedUuid }
+          +            state.copy(transceivers = current.copy(channelCue = cue, selectedRadio = selectedRadio))
+                   }
+               }
+           
+          @@ -313,6 +327,7 @@ class RadarViewModel(
+           
+               override fun onCleared() {
+                   stopSensorCollection()
+          +        bluetoothReporter.close()
+               }
+           
+               fun onAction(action: RadarAction) {
+          @@ -323,7 +338,11 @@ class RadarViewModel(
+                           val isTogglingOff = _uiState.value.transceivers.selectedUuid == action.uuid
+                           val newUuid = if (isTogglingOff) null else action.uuid
+                           _uiState.update {
+          -                    it.copy(transceivers = it.transceivers.copy(selectedUuid = newUuid, channelCue = null))
+          +                    it.copy(
+          +                        transceivers = it.transceivers.copy(
+          +                            selectedUuid = newUuid, channelCue = null, selectedRadio = null
+          +                        )
+          +                    )
+                           }
+                           // Only update the tracking service when selecting a different transponder to
+                           // avoid resetting a user-adjusted TX base on re-expand
+          @@ -331,6 +350,7 @@ class RadarViewModel(
+                               transponders.find { it.uuid == action.uuid }?.let { trackingService.setTransponder(it) }
+                           }
+                       }
+          +            is RadarAction.CreateMemories -> bluetoothReporter.createMemories(action.zoneId, action.memories)
+                       is RadarAction.SetTxFrequency -> trackingService.setTxBaseFrequency(action.frequencyHz)
+                       is RadarAction.AdjustTxFrequency -> trackingService.adjustTxBaseFrequency(action.deltaHz)
+                       is RadarAction.SetCtcssTone -> trackingService.setCtcssTone(action.toneHz)
+          @@ -434,8 +454,12 @@ class RadarViewModel(
+                       reporter.reportRotation(rotatorFormat, azimuth, elevation)
+                   }
+                   if (frequencyEnabled) {
+          -            _uiState.value.transceivers.selectedFrequency?.let { freq ->
+          -                reporter.reportFrequency(frequencyFormat, freq)
+          +            val transceivers = _uiState.value.transceivers
+          +            transceivers.selectedFrequency?.let { freq ->
+          +                val radio = transceivers.transmitters.find { it.uuid == transceivers.selectedUuid }
+          +                val uplinkLow = radio?.uplinkLow
+          +                val uplink = uplinkLow?.let { low -> (low + (radio.uplinkHigh ?: low)) / 2 }
+          +                reporter.reportFrequency(frequencyFormat, freq, uplink)
+                       }
+                   }
+               }
+          PATCH_END
+          git apply --verbose /tmp/part10.patch
+
+      - name: Add memory setup dialog
+        run: |
+          cat > /tmp/part11.patch <<'PATCH_END'
+          diff --git a/core/presentation/src/main/res/values/strings.xml b/core/presentation/src/main/res/values/strings.xml
+          index 326069c0..e46b5d98 100644
+          --- a/core/presentation/src/main/res/values/strings.xml
+          +++ b/core/presentation/src/main/res/values/strings.xml
+          @@ -142,6 +142,51 @@
+               <string name="radar_cue_vibrate">Alert: vibrate</string>
+               <string name="radar_cue_beep">Alert: vibrate + beep</string>
+               <string name="radar_cue_silent">Alert: off</string>
+          +    <string name="radar_mem_button">Add channels</string>
+          +    <string name="radar_mem_title">Add channels</string>
+          +    <string name="radar_mem_zone">Zone selected on the radio: %1$s</string>
+          +    <string name="radar_mem_name_hint">Name</string>
+          +    <string name="radar_mem_tone_hint">Transmit tone in Hz (blank for none)</string>
+          +    <string name="radar_mem_power_low">Low</string>
+          +    <string name="radar_mem_power_medium">Medium</string>
+          +    <string name="radar_mem_power_high">High</string>
+          +    <string name="radar_mem_power_turbo">Turbo</string>
+          +    <string name="radar_mem_receive">RX %1$s, %2$s</string>
+          +    <string name="radar_mem_transmit">TX %1$s</string>
+          +    <string name="radar_mem_receive_only">receive only</string>
+          +    <string name="radar_mem_covered">RX %1$s, already in this zone</string>
+          +    <string name="radar_mem_covered_both">RX %1$s, %2$s, already in this zone</string>
+          +    <string name="radar_mem_note">Accept writes these channels to the radio. Existing channels are not changed.</string>
+          +    <string name="radar_mem_nothing">All of these are already in this zone, so nothing will be written.</string>
+          +    <string name="radar_mem_writing">Adding channel %1$d of %2$d, keep the radio on</string>
+          +    <string name="radar_mem_done">Channels added: %1$d</string>
+          +    <string name="radar_mem_failed">Channels added: %1$d. Stopped: %2$s</string>
+          +    <string name="radar_mem_error_busy">the radio stayed busy</string>
+          +    <string name="radar_mem_error_tnc_mode">TNC Mode is on</string>
+          +    <string name="radar_mem_error_zone">the zone changed on the radio</string>
+          +    <string name="radar_mem_error_frequency">the radio doesn\'t allow this frequency</string>
+          +    <string name="radar_mem_error_full">the zone or the radio is full</string>
+          +    <string name="radar_mem_error_unconfirmed">the radio didn\'t confirm the write, so check the zone</string>
+          +    <string name="radar_mem_error_refused">the radio refused the channel</string>
+          +    <string name="radar_le_connecting">Bluetooth LE: connecting</string>
+          +    <string name="radar_le_connected">Bluetooth LE: connected</string>
+          +    <string name="radar_le_sending">Bluetooth LE: sending frequency</string>
+          +    <string name="radar_le_no_reply">Bluetooth LE: connected, but no reply</string>
+          +    <string name="radar_le_write_failed">Bluetooth LE: connected, but the device refused the data</string>
+          +    <string name="radar_le_not_found">Bluetooth LE: check the service and characteristic</string>
+          +    <string name="radar_le_disconnected">Bluetooth LE: not connected, retrying</string>
+          +    <string name="radar_le_signing_in">Bluetooth LE: signing in to the radio</string>
+          +    <string name="radar_le_wrong_code">Bluetooth LE: the radio code doesn\'t match</string>
+          +    <string name="radar_le_unsupported">Bluetooth LE: this firmware can\'t select memories</string>
+          +    <string name="radar_le_tnc_mode">Bluetooth LE: turn off TNC Mode on the radio</string>
+          +    <string name="radar_le_memory_mode">Bluetooth LE: switch the radio to memory mode</string>
+          +    <string name="radar_le_reading_zone">Bluetooth LE: reading the selected zone</string>
+          +    <string name="radar_le_no_memory">Bluetooth LE: no memory near this frequency in the selected zone</string>
+          +    <string name="radar_le_no_uplink">Bluetooth LE: not tuned, no channel in this zone has the right uplink</string>
+          +    <string name="radar_le_mismatch">Bluetooth LE: don\'t transmit, the radio\'s frequencies don\'t match the satellite</string>
+          +    <string name="radar_le_receive_only">Bluetooth LE: listening on a receive-only channel</string>
+          +    <string name="radar_le_radio_busy">Bluetooth LE: radio busy, waiting</string>
+          +    <string name="radar_le_tuned">Bluetooth LE: radio matches the satellite</string>
+               <string name="radar_doppler_tx_hint">Enter TX freq (MHz)</string>
+               <string name="radar_doppler_rx_hint">Enter RX freq (MHz)</string>
+               <string name="radar_doppler_offset_hint">Offset (kHz)</string>
+          @@ -272,6 +317,10 @@
+               <string name="prefs_bt_frequency_switch">Enable frequency output</string>
+               <string name="prefs_bt_frequency_device_hint">Device ID</string>
+               <string name="prefs_bt_frequency_output_hint">Format</string>
+          +    <string name="prefs_bt_le_switch">Use Bluetooth LE for frequency</string>
+          +    <string name="prefs_bt_le_service_hint">Service</string>
+          +    <string name="prefs_bt_le_characteristic_hint">Characteristic</string>
+          +    <string name="prefs_bt_le_radio_code_hint">D878 radio code (optional)</string>
+               <string name="prefs_bt_perm_error">Check your bluetooth permission</string>
+               <string name="prefs_net_perm_error">Check your network permission</string>
+           
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/MemorySetupDialog.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/MemorySetupDialog.kt
+          new file mode 100644
+          index 00000000..8592e507
+          --- /dev/null
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/MemorySetupDialog.kt
+          @@ -0,0 +1,144 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.feature.radar
+          +
+          +import androidx.compose.foundation.layout.Arrangement
+          +import androidx.compose.foundation.layout.Column
+          +import androidx.compose.foundation.layout.Row
+          +import androidx.compose.foundation.layout.fillMaxWidth
+          +import androidx.compose.foundation.layout.padding
+          +import androidx.compose.foundation.rememberScrollState
+          +import androidx.compose.foundation.verticalScroll
+          +import androidx.compose.material3.FilterChip
+          +import androidx.compose.material3.MaterialTheme
+          +import androidx.compose.material3.OutlinedTextField
+          +import androidx.compose.material3.Text
+          +import androidx.compose.runtime.Composable
+          +import androidx.compose.runtime.getValue
+          +import androidx.compose.runtime.mutableStateOf
+          +import androidx.compose.runtime.saveable.rememberSaveable
+          +import androidx.compose.runtime.setValue
+          +import androidx.compose.ui.Modifier
+          +import androidx.compose.ui.res.stringResource
+          +import androidx.compose.ui.unit.dp
+          +import androidx.compose.ui.unit.sp
+          +import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          +import com.rtbishop.look4sat.core.domain.model.RadioPower
+          +import com.rtbishop.look4sat.core.domain.model.RadioZone
+          +import com.rtbishop.look4sat.core.domain.model.SatRadio
+          +import com.rtbishop.look4sat.core.domain.predict.cleanMemoryPrefix
+          +import com.rtbishop.look4sat.core.domain.predict.isCoveredBy
+          +import com.rtbishop.look4sat.core.domain.predict.memoryPrefix
+          +import com.rtbishop.look4sat.core.domain.predict.parseTone
+          +import com.rtbishop.look4sat.core.domain.predict.planMemories
+          +import com.rtbishop.look4sat.core.domain.predict.suggestedTone
+          +import com.rtbishop.look4sat.core.presentation.ConfirmDialog
+          +import com.rtbishop.look4sat.core.presentation.R
+          +import com.rtbishop.look4sat.core.presentation.formatFrequency
+          +
+          +/** Shows exactly what will be stored on the radio, and stores nothing until it is accepted. */
+          +@Composable
+          +internal fun MemorySetupDialog(
+          +    satelliteName: String,
+          +    radio: SatRadio,
+          +    zone: RadioZone,
+          +    onCreate: (List<RadioMemory>) -> Unit,
+          +    onDismiss: () -> Unit
+          +) {
+          +    var prefix by rememberSaveable { mutableStateOf(memoryPrefix(satelliteName)) }
+          +    var tone by rememberSaveable { mutableStateOf(radio.suggestedTone()?.toString().orEmpty()) }
+          +    var power by rememberSaveable { mutableStateOf(RadioPower.High) }
+          +    val uplink = radio.uplinkLow
+          +    val isToneValid = uplink == null || tone.isBlank() || parseTone(tone) != null
+          +    val planned = radio.planMemories(prefix.trim())
+          +    val missing = planned.filterNot { it.isCoveredBy(zone.memories) }
+          +    ConfirmDialog(
+          +        title = stringResource(R.string.radar_mem_title),
+          +        onCancel = onDismiss,
+          +        onAccept = {
+          +            if (prefix.isNotBlank() && isToneValid) {
+          +                onCreate(missing.map { RadioMemory(it.name, it.receiveHz, it.transmitHz, parseTone(tone), power) })
+          +            }
+          +        }
+          +    ) {
+          +        Column(
+          +            verticalArrangement = Arrangement.spacedBy(8.dp),
+          +            modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp)
+          +        ) {
+          +            Text(stringResource(R.string.radar_mem_zone, zone.name.ifEmpty { "${zone.id + 1}" }))
+          +            OutlinedTextField(
+          +                value = prefix,
+          +                onValueChange = { prefix = cleanMemoryPrefix(it) },
+          +                singleLine = true,
+          +                label = { Text(stringResource(R.string.radar_mem_name_hint)) },
+          +                isError = prefix.isBlank(),
+          +                modifier = Modifier.fillMaxWidth()
+          +            )
+          +            if (uplink != null) {
+          +                OutlinedTextField(
+          +                    value = tone,
+          +                    onValueChange = { tone = it },
+          +                    singleLine = true,
+          +                    label = { Text(stringResource(R.string.radar_mem_tone_hint)) },
+          +                    isError = !isToneValid,
+          +                    modifier = Modifier.fillMaxWidth()
+          +                )
+          +                PowerRow(power) { power = it }
+          +            }
+          +            planned.forEach { memory ->
+          +                val isCovered = memory !in missing
+          +                val receive = formatFrequency(memory.receiveHz)
+          +                val transmit = memory.transmitHz?.let { stringResource(R.string.radar_mem_transmit, formatFrequency(it)) }
+          +                    ?: stringResource(R.string.radar_mem_receive_only)
+          +                Column {
+          +                    Text(memory.name)
+          +                    Text(
+          +                        text = when {
+          +                            !isCovered -> stringResource(R.string.radar_mem_receive, receive, transmit)
+          +                            uplink != null -> stringResource(R.string.radar_mem_covered_both, receive, transmit)
+          +                            else -> stringResource(R.string.radar_mem_covered, receive)
+          +                        },
+          +                        fontSize = 14.sp,
+          +                        color = MaterialTheme.colorScheme.onSurfaceVariant
+          +                    )
+          +                }
+          +            }
+          +            val note = if (missing.isEmpty()) R.string.radar_mem_nothing else R.string.radar_mem_note
+          +            Text(text = stringResource(note), fontSize = 14.sp)
+          +        }
+          +    }
+          +}
+          +
+          +@Composable
+          +private fun PowerRow(selected: RadioPower, onSelect: (RadioPower) -> Unit) {
+          +    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          +        RadioPower.entries.forEach { power ->
+          +            val label = when (power) {
+          +                RadioPower.Low -> R.string.radar_mem_power_low
+          +                RadioPower.Medium -> R.string.radar_mem_power_medium
+          +                RadioPower.High -> R.string.radar_mem_power_high
+          +                RadioPower.Turbo -> R.string.radar_mem_power_turbo
+          +            }
+          +            FilterChip(
+          +                selected = power == selected,
+          +                onClick = { onSelect(power) },
+          +                label = { Text(stringResource(label)) }
+          +            )
+          +        }
+          +    }
+          +}
+          PATCH_END
+          git apply --verbose /tmp/part11.patch
+
+      - name: Add D878 remote control (1 of 2)
+        run: |
+          cat > /tmp/part12.patch <<'PATCH_END'
           diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt
           new file mode 100644
-          index 00000000..56ad6fd3
+          index 00000000..62deb208
           --- /dev/null
           +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt
-          @@ -0,0 +1,230 @@
+          @@ -0,0 +1,435 @@
           +/*
           + * Look4Sat. Amateur radio satellite tracker and pass predictor.
           + * Copyright (C) 2019-2026 Arty Bishop and contributors.
@@ -2464,20 +3215,28 @@ jobs:
           + */
           +package com.rtbishop.look4sat.core.data.framework
           +
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetup
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetupError
+          +import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          +import com.rtbishop.look4sat.core.domain.model.RadioZone
+          +import com.rtbishop.look4sat.core.domain.model.StoredMemory
           +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
           +import kotlin.math.abs
+          +import kotlin.math.roundToInt
           +
           +/**
           + * Follows a frequency on an AnyTone D878 with the custom firmware from github.com/mcdaniel67/d878-cfw.
           + * The firmware cannot be given a frequency, but it can select a saved memory without writing to the
           + * codeplug. So this reads the memories in the zone chosen on the radio and keeps the one with the
-          + * nearest receive frequency selected. Protocol: docs/remote.md in mcdaniel67/anytone878_kitchen.
+          + * nearest frequencies selected. A memory that could transmit off the uplink is never selected.
+          + * It writes to the codeplug only in [createMemories]. Protocol: docs/remote.md in mcdaniel67/anytone878_kitchen.
           + *
           + * One request is outstanding at a time. Not thread-safe.
           + */
           +class D878Session(private val key: ByteArray, private val write: (ByteArray) -> Unit) {
           +
-          +    private class Memory(val slot: Int, val channelId: Int, val frequencyHz: Long)
+          +    /** The list of memories leaves out the transmit frequency, which is read when a memory is in range. */
+          +    private class Memory(val slot: Int, val channelId: Int, val frequencyHz: Long, var transmitHz: Long? = null)
           +
           +    private val decoder = KissDecoder { type, body -> if (type == COMMAND_FRAME) onReply(body) }
           +    private val memories = mutableListOf<Memory>()
@@ -2485,6 +3244,10 @@ jobs:
           +    private var nextSlot = 0
           +    private var activeSlot = NONE
           +    private var targetHz = 0L
+          +    private var uplinkHz: Long? = null
+          +    private var liveReceiveHz = 0L
+          +    private var liveTransmitHz = 0L
+          +    private var isConfirming = false
           +    private var request: ByteArray? = null
           +    private var requestMs = 0L
           +    private var lastReplyMs = 0L
@@ -2492,11 +3255,28 @@ jobs:
           +    private var missedReplies = 0
           +    private var isOpen = false
           +
+          +    // Memories still to be added, and where to
+          +    private val toCreate = ArrayDeque<RadioMemory>()
+          +    private var createZone = NONE
+          +    private var createTag = 0
+          +    private var created = 0
+          +    private var createTotal = 0
+          +    private var createRefusals = 0
+          +    private var setupEndedMs = 0L
+          +
+          +    /** Known once the whole zone has been read. */
+          +    var radioZone: RadioZone? = null
+          +        private set
+          +
+          +    var memorySetup: MemorySetup? = null
+          +        private set
+          +
           +    var status = ReporterStatus.SigningIn
           +        private set
           +
           +    /** Starts over on a new connection. */
           +    fun reset() {
+          +        if (toCreate.isNotEmpty()) endSetup(MemorySetupError.Unconfirmed)
           +        decoder.reset()
           +        forgetZone()
           +        request = null
@@ -2505,13 +3285,33 @@ jobs:
           +        status = ReporterStatus.SigningIn
           +    }
           +
+          +    /** Adds [memories] to [zoneId] one at a time, beginning with the next [tick]. */
+          +    fun createMemories(zoneId: Int, memories: List<RadioMemory>) {
+          +        if (toCreate.isNotEmpty() || memories.isEmpty()) return
+          +        toCreate.addAll(memories)
+          +        createZone = zoneId
+          +        created = 0
+          +        createTotal = memories.size
+          +        createRefusals = 0
+          +        memorySetup = MemorySetup.Writing(created, createTotal)
+          +    }
+          +
           +    /** Call about once a second: this also keeps the session open. */
-          +    fun tick(nowMs: Long, targetHz: Long) {
+          +    fun tick(nowMs: Long, targetHz: Long, uplinkHz: Long? = null) {
           +        this.nowMs = nowMs
           +        this.targetHz = targetHz
+          +        this.uplinkHz = uplinkHz
+          +        isConfirming = false
+          +        if (toCreate.isEmpty() && nowMs - setupEndedMs > SETUP_RESULT_MS) memorySetup = null
           +        if (status == ReporterStatus.WrongCode) return
           +        if (request != null) {
-          +            if (nowMs - requestMs < REPLY_TIMEOUT_MS) return
+          +            val isCreating = request?.get(1) == 'U'.code.toByte()
+          +            if (nowMs - requestMs < if (isCreating) CREATE_TIMEOUT_MS else REPLY_TIMEOUT_MS) return
+          +            // It may have been stored, so asking again could store it twice
+          +            if (isCreating) {
+          +                endSetup(MemorySetupError.Unconfirmed)
+          +                forgetZone()
+          +            }
           +            missedReplies++
           +            if (missedReplies >= MAX_MISSED_REPLIES) {
           +                isOpen = false
@@ -2540,8 +3340,8 @@ jobs:
           +        if (body.size < 3 || body[0] != 'r'.code.toByte() || body[1] != sent[1]) return
           +        val command = sent[1].toInt().toChar()
           +        // Replies about memories repeat the request, so a late one cannot be mistaken for the current one
-          +        if (command == 'C' || command == 'M') {
-          +            val fields = sent.size - 2
+          +        if (command != 'L' && command != 'S') {
+          +            val fields = if (command == 'U') 2 else sent.size - 2
           +            if (body.size < 3 + fields) return
           +            if ((0 until fields).any { body[3 + it] != sent[2 + it] }) return
           +        }
@@ -2553,6 +3353,9 @@ jobs:
           +            'S' -> onStatus(body)
           +            'C' -> onMemories(body)
           +            'M' -> onSelected(body)
+          +            'Z' -> onZoneName(body)
+          +            'I' -> onDetails(body)
+          +            'U' -> onCreated(body)
           +        }
           +    }
           +
@@ -2568,9 +3371,17 @@ jobs:
           +        }
           +        activeSlot = body.byteAt(STATUS_SLOT)
           +        val activeZone = body.byteAt(STATUS_ZONE)
+          +        val side = STATUS_FREQUENCIES + if (body.byteAt(STATUS_MAIN_SIDE) == 1) 8 else 0
+          +        liveReceiveHz = body.frequencyAt(side)
+          +        liveTransmitHz = body.frequencyAt(side + 4)
           +        val isTransmitting = body.byteAt(STATUS_TRANSMITTING) != 0
+          +        val isTncModeOn = body.byteAt(STATUS_TNC_MODE) != 0
+          +        if (toCreate.isNotEmpty()) {
+          +            if (isTncModeOn) endSetup(MemorySetupError.TncModeOn)
+          +            else if (activeZone != createZone) endSetup(MemorySetupError.ZoneChanged)
+          +        }
           +        when {
-          +            body.byteAt(STATUS_TNC_MODE) != 0 -> status = ReporterStatus.TncModeOn
+          +            isTncModeOn -> status = ReporterStatus.TncModeOn
           +            activeZone == NONE -> status = ReporterStatus.MemoryModeNeeded
           +            activeZone != zone -> {
           +                forgetZone()
@@ -2578,9 +3389,32 @@ jobs:
           +                readMemories()
           +            }
           +            nextSlot != NONE -> readMemories()
-          +            else -> selectNearest(isTransmitting)
+          +            radioZone == null -> send('Z', zone.toByte())
+          +            toCreate.isNotEmpty() -> if (isTransmitting) onCreateRefused(RESULT_BUSY) else createNext()
+          +            else -> {
+          +                val unread = if (uplinkHz == null) null else memories.find { isReceivable(it) && it.transmitHz == null }
+          +                if (unread == null) selectNearest(isTransmitting) else sendFor('I', unread)
+          +            }
           +        }
           +    }
+          +
+          +    private fun isReceivable(memory: Memory) = abs(memory.frequencyHz - targetHz) <= MAX_OFFSET_HZ
+          +
+          +    private fun sendFor(command: Char, memory: Memory) {
+          +        val id = memory.channelId
+          +        send(command, zone.toByte(), memory.slot.toByte(), id.toByte(), (id shr 8).toByte())
+          +    }
+          +
+          +    private fun onDetails(body: ByteArray) {
+          +        if (body.byteAt(2) != RESULT_OK || body.size < DETAILS_SIZE) return onRefused(body.byteAt(2))
+          +        val isReceiveOnly = body.byteAt(DETAILS_OPTIONS) and FLAG_RECEIVE_ONLY != 0
+          +        memories.find { it.slot == body.byteAt(4) }?.transmitHz =
+          +            if (isReceiveOnly) RECEIVE_ONLY else body.frequencyAt(DETAILS_TRANSMIT)
+          +        radioZone = radioZone?.copy(memories = describeMemories())
+          +        send('S')
+          +    }
+          +
+          +    private fun describeMemories() = memories.map { StoredMemory(it.frequencyHz, it.transmitHz) }
           +
           +    private fun readMemories() {
           +        status = ReporterStatus.ReadingZone
@@ -2598,7 +3432,7 @@ jobs:
           +            memories += Memory(
           +                slot = body.byteAt(row),
           +                channelId = body.byteAt(row + 1) or (body.byteAt(row + 2) shl 8),
-          +                frequencyHz = (0..3).fold(0L) { sum, i -> sum or (body.byteAt(row + 4 + i).toLong() shl 8 * i) } * 10
+          +                frequencyHz = body.frequencyAt(row + 4)
           +            )
           +        }
           +        // A cursor that does not advance would never end
@@ -2607,24 +3441,118 @@ jobs:
           +        if (nextSlot == NONE) send('S') else readMemories()
           +    }
           +
-          +    private fun selectNearest(isTransmitting: Boolean) {
-          +        val inRange = memories.filter { abs(it.frequencyHz - targetHz) <= MAX_OFFSET_HZ }
-          +        val distance = inRange.minOfOrNull { abs(it.frequencyHz - targetHz) }
-          +        val nearest = inRange.filter { abs(it.frequencyHz - targetHz) == distance }
-          +        when {
-          +            nearest.isEmpty() -> status = ReporterStatus.NoMemory
-          +            nearest.any { it.slot == activeSlot } -> status = ReporterStatus.Tuned
-          +            isTransmitting -> status = ReporterStatus.RadioBusy
-          +            else -> nearest.first().let {
-          +                send('M', zone.toByte(), it.slot.toByte(), it.channelId.toByte(), (it.channelId shr 8).toByte())
-          +            }
+          +    private fun onZoneName(body: ByteArray) {
+          +        if (body.byteAt(2) != RESULT_OK) return onRefused(body.byteAt(2))
+          +        val isFound = body.size >= 7 + NAME_SIZE && body.byteAt(5) > 0 && body.byteAt(6) == zone
+          +        val name = if (isFound) String(body, 7, NAME_SIZE, Charsets.ISO_8859_1).substringBefore('\u0000').trim() else ""
+          +        radioZone = RadioZone(zone, name, describeMemories())
+          +        send('S')
+          +    }
+          +
+          +    private fun createNext() {
+          +        val memory = toCreate.first()
+          +        val name = memory.name.toByteArray(Charsets.US_ASCII).copyOf(NAME_SIZE)
+          +        val transmitHz = memory.transmitHz ?: memory.receiveHz
+          +        val receiveOnly = if (memory.transmitHz == null) FLAG_RECEIVE_ONLY else 0
+          +        val tone = memory.toneHz?.takeIf { memory.transmitHz != null }?.let { (it * 10).roundToInt() } ?: 0
+          +        createTag = (createTag + 1) and 0xFF
+          +        send(
+          +            'U', createZone.toByte(), createTag.toByte(), CREATE_FM, *name,
+          +            *littleEndian(memory.receiveHz / 10, 4), *littleEndian(transmitHz / 10, 4),
+          +            (memory.power.ordinal or receiveOnly or FLAG_WIDE).toByte(), *littleEndian(tone.toLong(), 2)
+          +        )
+          +    }
+          +
+          +    private fun onCreated(body: ByteArray) {
+          +        val result = body.byteAt(2)
+          +        if (result != RESULT_OK) return onCreateRefused(result)
+          +        toCreate.removeFirst()
+          +        created++
+          +        createRefusals = 0
+          +        if (toCreate.isEmpty()) {
+          +            endSetup(null)
+          +            // Reading the zone again finds the new memories where the radio put them
+          +            forgetZone()
+          +            send('S')
+          +        } else {
+          +            memorySetup = MemorySetup.Writing(created, createTotal)
+          +            createNext()
           +        }
+          +    }
+          +
+          +    private fun onCreateRefused(result: Int) {
+          +        // Nothing was stored when the radio is busy, so the next status leads to another attempt
+          +        if (result == RESULT_BUSY && ++createRefusals < MAX_CREATE_REFUSALS) {
+          +            status = ReporterStatus.RadioBusy
+          +            return
+          +        }
+          +        endSetup(
+          +            when (result) {
+          +                RESULT_BUSY -> MemorySetupError.RadioBusy
+          +                RESULT_STALE -> MemorySetupError.ZoneChanged
+          +                RESULT_TNC_MODE_ON -> MemorySetupError.TncModeOn
+          +                RESULT_VERIFY_FAILED -> MemorySetupError.Unconfirmed
+          +                RESULT_FREQUENCY -> MemorySetupError.FrequencyNotAllowed
+          +                RESULT_NO_SPACE -> MemorySetupError.ZoneFull
+          +                else -> MemorySetupError.Refused
+          +            }
+          +        )
+          +        forgetZone()
+          +    }
+          +
+          +    private fun endSetup(error: MemorySetupError?) {
+          +        toCreate.clear()
+          +        setupEndedMs = nowMs
+          +        memorySetup = if (error == null) MemorySetup.Done(created) else MemorySetup.Failed(error, created)
+          +    }
+          +
+          +    private fun littleEndian(value: Long, size: Int) = ByteArray(size) { (value shr 8 * it).toByte() }
+          +
+          +    private fun selectNearest(isTransmitting: Boolean) {
+          +        val receivable = memories.filter(::isReceivable)
+          +        // A memory that cannot transmit is a safe way to listen when none has the right uplink
+          +        val candidates = receivable.filter { isUplinkRight(it.transmitHz) }
+          +            .ifEmpty { receivable.filter { it.transmitHz == RECEIVE_ONLY } }
+          +        val smallest = candidates.minOfOrNull(::offset)
+          +        val nearest = candidates.filter { offset(it) == smallest }
+          +        val active = nearest.find { it.slot == activeSlot }
+          +        when {
+          +            receivable.isEmpty() -> status = ReporterStatus.NoMemory
+          +            nearest.isEmpty() -> status = ReporterStatus.NoUplinkMemory
+          +            active != null -> status = checkRadio(active)
+          +            isTransmitting || isConfirming -> status = ReporterStatus.RadioBusy
+          +            else -> sendFor('M', nearest.first())
+          +        }
+          +    }
+          +
+          +    /** Compares what the radio is really set to, which can differ from the memory. */
+          +    private fun checkRadio(active: Memory): ReporterStatus {
+          +        val isReceiveRight = abs(liveReceiveHz - targetHz) <= MAX_OFFSET_HZ
+          +        val isListening = uplinkHz != null && active.transmitHz == RECEIVE_ONLY
+          +        return when {
+          +            !isReceiveRight || !isListening && !isUplinkRight(liveTransmitHz) -> ReporterStatus.Mismatch
+          +            isListening -> ReporterStatus.ReceiveOnly
+          +            else -> ReporterStatus.Tuned
+          +        }
+          +    }
+          +
+          +    private fun isUplinkRight(transmitHz: Long?): Boolean {
+          +        val uplink = uplinkHz ?: return true
+          +        return transmitHz != null && abs(transmitHz - uplink) <= MAX_UPLINK_OFFSET_HZ
+          +    }
+          +
+          +    private fun offset(memory: Memory): Long {
+          +        val uplink = uplinkHz
+          +        val transmit = memory.transmitHz
+          +        val isCompared = uplink != null && transmit != null && transmit != RECEIVE_ONLY
+          +        return abs(memory.frequencyHz - targetHz) + if (isCompared) abs(transmit - uplink) else 0L
           +    }
           +
           +    private fun onSelected(body: ByteArray) {
           +        if (body.byteAt(2) == RESULT_OK) {
-          +            activeSlot = body.byteAt(4)
-          +            status = ReporterStatus.Tuned
+          +            // Ask what the radio is set to now instead of assuming that it worked
+          +            isConfirming = true
+          +            send('S')
           +        } else {
           +            onRefused(body.byteAt(2))
           +        }
@@ -2644,12 +3572,17 @@ jobs:
           +    }
           +
           +    private fun forgetZone() {
+          +        radioZone = null
           +        memories.clear()
           +        zone = NONE
           +        nextSlot = 0
           +    }
           +
           +    private fun ByteArray.byteAt(index: Int): Int = this[index].toInt() and 0xFF
+          +
+          +    /** The radio counts in units of 10 Hz. */
+          +    private fun ByteArray.frequencyAt(index: Int): Long =
+          +        (0..3).fold(0L) { sum, i -> sum or (byteAt(index + i).toLong() shl 8 * i) } * 10
           +
           +    private companion object {
           +        const val COMMAND_FRAME = 6
@@ -2658,9 +3591,25 @@ jobs:
           +        const val MAX_MISSED_REPLIES = 2
           +        const val SESSION_TIMEOUT_MS = 12_000L
           +
+          +        /** The radio searches every zone and scan list, then reads back what it stored. */
+          +        const val CREATE_TIMEOUT_MS = 30_000L
+          +        const val MAX_CREATE_REFUSALS = 20
+          +        const val SETUP_RESULT_MS = 20_000L
+          +
+          PATCH_END
+
+      - name: Add D878 remote control (2 of 2)
+        run: |
+          cat >> /tmp/part12.patch <<'PATCH_END'
           +        /** Covers the largest Doppler shift of the ISS on 70 cm when only the centre channel is saved. */
           +        const val MAX_OFFSET_HZ = 12_000L
           +
+          +        /** Covers the shift on 2 m around a fixed uplink, and half a step on 70 cm with room to spare. */
+          +        const val MAX_UPLINK_OFFSET_HZ = 5_000L
+          +        const val RECEIVE_ONLY = 0L
+          +
+          +        const val STATUS_FREQUENCIES = 2
+          +        const val STATUS_MAIN_SIDE = 18
           +        const val STATUS_TRANSMITTING = 20
           +        const val STATUS_TNC_MODE = 23
           +        const val STATUS_REVISION = 57
@@ -2668,25 +3617,37 @@ jobs:
           +        const val STATUS_SLOT = 59
           +        const val STATUS_SIZE = 60
           +        const val MEMORY_ROW_SIZE = 28
+          +        const val NAME_SIZE = 16
+          +        const val DETAILS_TRANSMIT = 31
+          +        const val DETAILS_OPTIONS = 35
+          +        const val DETAILS_SIZE = 41
+          +
+          +        const val CREATE_FM: Byte = 0
+          +        const val FLAG_RECEIVE_ONLY = 4
+          +        const val FLAG_WIDE = 8
           +
           +        const val RESULT_OK = 0
+          +        const val RESULT_BUSY = 1
           +        const val RESULT_STALE = 2
           +        const val RESULT_MEMORY_MODE_NEEDED = 3
           +        const val RESULT_TNC_MODE_ON = 4
+          +        const val RESULT_VERIFY_FAILED = 9
+          +        const val RESULT_FREQUENCY = 11
+          +        const val RESULT_NO_SPACE = 14
           +    }
           +}
           PATCH_END
-          git apply --verbose /tmp/part9.patch
+          git apply --verbose /tmp/part12.patch
 
-      - name: Add D878 remote control tests
+      - name: Add D878 remote control tests (1 of 2)
         run: |
-          cat > /tmp/part10.patch <<'PATCH_END'
+          cat > /tmp/part13.patch <<'PATCH_END'
           diff --git a/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt
           new file mode 100644
-          index 00000000..cbe9b744
+          index 00000000..91524efd
           --- /dev/null
           +++ b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt
-          @@ -0,0 +1,202 @@
+          @@ -0,0 +1,493 @@
           +/*
           + * Look4Sat. Amateur radio satellite tracker and pass predictor.
           + * Copyright (C) 2019-2026 Arty Bishop and contributors.
@@ -2706,6 +3667,12 @@ jobs:
           + */
           +package com.rtbishop.look4sat.core.data.framework
           +
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetup
+          +import com.rtbishop.look4sat.core.domain.model.MemorySetupError
+          +import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          +import com.rtbishop.look4sat.core.domain.model.RadioPower
+          +import com.rtbishop.look4sat.core.domain.model.RadioZone
+          +import com.rtbishop.look4sat.core.domain.model.StoredMemory
           +import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
           +import org.junit.Assert.assertEquals
           +import org.junit.Assert.assertTrue
@@ -2718,9 +3685,15 @@ jobs:
           +
           +    /** Answers like the firmware does. Requests that change nothing on the radio are not recorded. */
           +    private inner class Radio(var zones: Map<Int, List<Long>>) {
+          +        /** Transmit frequencies by zone, 0 for receive only. The receive frequency is used when absent. */
+          +        var uplinks = mapOf<Int, List<Long>>()
+          +        var detailRequests = 0
           +        var zone = 0
           +        var slot = 0
           +        var isTncOn = false
+          +        var mainSide = 0
+          +        var isTalkAround = false
+          +        var isStuck = false
           +        var isMemoryMode = true
           +        var isTransmitting = false
           +        var isSilent = false
@@ -2728,15 +3701,18 @@ jobs:
           +        var firstChannelId = 0x1C0
           +        val selected = mutableListOf<Int>()
           +        var requests = 0
+          +        val stored = mutableListOf<List<Int>>()
+          +        val createResults = ArrayDeque<Int>()
+          +        var isCreateSilent = false
           +        var beforeReply: (Char) -> Unit = {}
           +        var now = 0L
           +        private val outgoing = ArrayDeque<ByteArray>()
           +        private val decoder = KissDecoder { _, body -> receive(body) }
           +        val session = D878Session(key) { decoder.feed(it) }
           +
-          +        fun tick(targetHz: Long) {
+          +        fun tick(targetHz: Long, uplinkHz: Long? = null) {
           +            now += 1000
-          +            session.tick(now, targetHz)
+          +            session.tick(now, targetHz, uplinkHz)
           +            while (outgoing.isNotEmpty()) session.onData(outgoing.removeFirst(), now)
           +        }
           +
@@ -2746,6 +3722,15 @@ jobs:
           +        }
           +
           +        private fun number(value: Long, size: Int) = IntArray(size) { (value shr 8 * it).toInt() and 0xFF }
+          +
+          +        /** Side A then side B, each with receive and transmit. */
+          +        private fun frequencies(): IntArray {
+          +            val receive = zones[zone]?.getOrNull(slot) ?: 0L
+          +            val stored = uplinks[zone]?.getOrNull(slot)?.takeIf { it != 0L } ?: receive
+          +            val main = number(receive / 10, 4) + number((if (isTalkAround) receive else stored) / 10, 4)
+          +            val other = number(14_670_000, 4) + number(14_610_000, 4)
+          +            return if (mainSide == 1) other + main else main + other
+          +        }
           +
           +        private fun receive(body: ByteArray) {
           +            requests++
@@ -2760,7 +3745,7 @@ jobs:
           +            if (!isOpen) return
           +            when (command) {
           +                'S' -> reply(
-          +                    'S'.code, *IntArray(18), if (isTransmitting) 1 else 0, 0, 0xFF, if (isTncOn) 1 else 0,
+          +                    'S'.code, *frequencies(), mainSide, 0, if (isTransmitting) 1 else 0, 0, 0xFF, if (isTncOn) 1 else 0,
           +                    *IntArray(32), 0, 5, if (isMemoryMode) zone else 0xFF, if (isMemoryMode) slot else 0xFF, 1
           +                )
           +                'C' -> {
@@ -2774,12 +3759,44 @@ jobs:
           +                    }
           +                    reply('C'.code, 0, fields[0], fields[1], if (isLast) 0xFF else next, page.size, *rows.toIntArray())
           +                }
+          +                'Z' -> {
+          +                    val name = "Zone ${fields[0]}".toByteArray().copyOf(16).map { it.toInt() }
+          +                    reply('Z'.code, 0, fields[0], 0xFF, 1, fields[0], *name.toIntArray())
+          +                }
+          +                'I' -> {
+          +                    detailRequests++
+          +                    val receive = zones.getValue(fields[0])[fields[1]]
+          +                    val transmit = uplinks[fields[0]]?.getOrNull(fields[1]) ?: receive
+          +                    val options = if (transmit == 0L) 6 else 2
+          +                    val sent = if (transmit == 0L) receive else transmit
+          +                    reply(
+          +                        'I'.code, 0, *fields.toIntArray(), *IntArray(20), *number(receive / 10, 4),
+          +                        *number(sent / 10, 4), options, 0, 0, 0, 0, 0x60
+          +                    )
+          +                }
+          +                'U' -> {
+          +                    val result = createResults.removeFirstOrNull() ?: 0
+          +                    if (result == 0) {
+          +                        stored += fields
+          +                        val frequency = (0..3).sumOf { fields[19 + it].toLong() shl 8 * it } * 10
+          +                        val uplink = (0..3).sumOf { fields[23 + it].toLong() shl 8 * it } * 10
+          +                        val known = zones.getValue(fields[0]).indices.map { uplinks[fields[0]]?.getOrNull(it) ?: 0L }
+          +                        uplinks = uplinks + (fields[0] to known + uplink)
+          +                        zones = zones + (fields[0] to zones.getValue(fields[0]) + frequency)
+          +                    }
+          +                    val slot = zones.getValue(fields[0]).lastIndex
+          +                    if (!isCreateSilent) {
+          +                        reply('U'.code, result, fields[0], fields[1], slot, *number(firstChannelId + slot.toLong(), 2))
+          +                    }
+          +                }
           +                'M' -> {
           +                    val isKnown = fields[2] + fields[3] * 256 == firstChannelId + fields[1]
           +                    val result = if (isTncOn) 4 else if (!isMemoryMode) 3 else if (!isKnown) 2 else if (isTransmitting) 1 else 0
           +                    if (result == 0) {
-          +                        zone = fields[0]
-          +                        slot = fields[1]
+          +                        if (!isStuck) {
+          +                            zone = fields[0]
+          +                            slot = fields[1]
+          +                        }
           +                        selected += slot
           +                    }
           +                    reply('M'.code, result, *fields.toIntArray())
@@ -2888,9 +3905,1257 @@ jobs:
           +        assertEquals(listOf(2), radio.selected)
           +        assertEquals(ReporterStatus.Tuned, radio.session.status)
           +    }
+          +
+          +    private fun memories(vararg frequencies: Long) = frequencies.mapIndexed { index, frequency ->
+          +        RadioMemory("ISS ${index + 1}", frequency, 145_990_000L, 67.0, RadioPower.High)
+          +    }
+          +
+          +    @Test
+          +    fun `zone is described once it has been read`() {
+          +        val radio = Radio(mapOf(3 to iss))
+          +        radio.zone = 3
+          +        radio.tick(437_800_000L)
+          +        assertEquals(RadioZone(3, "Zone 3", iss.map { StoredMemory(it) }), radio.session.radioZone)
+          +    }
+          +
+          +    @Test
+          +    fun `memories are stored in order and then used`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L)))
+          +        radio.tick(437_810_000L)
+          +        assertEquals(ReporterStatus.NoMemory, radio.session.status)
+          +        radio.session.createMemories(0, memories(*iss.toLongArray()))
+          +        assertEquals(MemorySetup.Writing(0, 5), radio.session.memorySetup)
+          +        repeat(2) { radio.tick(437_810_000L) }
+          +        assertEquals(MemorySetup.Done(5), radio.session.memorySetup)
+          +        assertEquals(listOf(146_700_000L) + iss, radio.zones[0])
+          +        assertEquals(listOf(146_700_000L) + iss, radio.session.radioZone?.memories?.map { it.receiveHz })
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +        assertEquals(listOf(1), radio.selected)
+          +        repeat(25) { radio.tick(437_810_000L) }
+          +        assertEquals(null, radio.session.memorySetup)
+          +        assertEquals(5, radio.stored.size)
+          +    }
+          +
+          +    @Test
+          +    fun `memory is encoded the way the radio expects`() {
+          +        val radio = Radio(mapOf(2 to iss))
+          +        radio.zone = 2
+          +        radio.tick(437_800_000L)
+          +        val receiveOnly = RadioMemory("Listen", 437_550_000L, null, 67.0, RadioPower.Turbo)
+          +        radio.session.createMemories(2, memories(437_810_000L) + receiveOnly)
+          +        repeat(2) { radio.tick(437_800_000L) }
+          +        fun number(value: Int, size: Int) = List(size) { (value shr 8 * it) and 0xFF }
+          +        fun name(text: String) = text.toByteArray().copyOf(16).map { it.toInt() }
+          +        val repeater = listOf(2, 1, 0) + name("ISS 1") + number(43_781_000, 4) + number(14_599_000, 4) + 10 + number(670, 2)
+          +        val beacon = listOf(2, 2, 0) + name("Listen") + number(43_755_000, 4) + number(43_755_000, 4) + 15 + number(0, 2)
+          +        assertEquals(listOf(repeater, beacon), radio.stored)
+          +    }
+          +
+          +    @Test
+          +    fun `busy radio is asked again without storing twice`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L)))
+          +        radio.tick(437_800_000L)
+          +        radio.createResults.addAll(listOf(0, 1, 1, 0))
+          +        radio.session.createMemories(0, memories(437_805_000L, 437_800_000L))
+          +        repeat(6) { radio.tick(437_800_000L) }
+          +        assertEquals(MemorySetup.Done(2), radio.session.memorySetup)
+          +        assertEquals(listOf(146_700_000L, 437_805_000L, 437_800_000L), radio.zones[0])
+          +    }
+          +
+          +    @Test
+          +    fun `refusal stops the rest and is explained`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L)))
+          +        radio.tick(437_800_000L)
+          +        radio.createResults.addAll(listOf(0, 11))
+          +        radio.session.createMemories(0, memories(*iss.toLongArray()))
+          +        repeat(3) { radio.tick(437_800_000L) }
+          +        assertEquals(MemorySetup.Failed(MemorySetupError.FrequencyNotAllowed, 1), radio.session.memorySetup)
+          +        assertEquals(1, radio.stored.size)
+          +    }
+          +
+          +    @Test
+          +    fun `unanswered write is never repeated`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L)))
+          +        radio.tick(437_800_000L)
+          +        radio.isCreateSilent = true
+          +        radio.session.createMemories(0, memories(*iss.toLongArray()))
+          +        repeat(32) { radio.tick(437_800_000L) }
+          +        assertEquals(MemorySetup.Failed(MemorySetupError.Unconfirmed, 0), radio.session.memorySetup)
+          +        repeat(60) { radio.tick(437_800_000L) }
+          +        assertEquals(1, radio.stored.size)
+          +        assertEquals(listOf(146_700_000L, 437_810_000L), radio.session.radioZone?.memories?.map { it.receiveHz })
+          +    }
+          +
+          +    @Test
+          +    fun `nothing is stored when the radio has moved on`() {
+          +        val radio = Radio(mapOf(0 to iss, 1 to listOf(146_700_000L)))
+          +        radio.tick(437_800_000L)
+          +        radio.session.createMemories(0, memories(437_550_000L))
+          +        radio.zone = 1
+          +        radio.tick(437_800_000L)
+          +        assertEquals(MemorySetup.Failed(MemorySetupError.ZoneChanged, 0), radio.session.memorySetup)
+          +        radio.session.createMemories(1, memories(437_550_000L))
+          +        radio.isTncOn = true
+          +        radio.tick(437_800_000L)
+          +        assertEquals(MemorySetup.Failed(MemorySetupError.TncModeOn, 0), radio.session.memorySetup)
+          +        radio.isTncOn = false
+          +        radio.tick(437_800_000L)
+          +        radio.session.createMemories(1, memories(437_550_000L))
+          +        radio.session.reset()
+          +        repeat(5) { radio.tick(437_800_000L) }
+          +        assertEquals(MemorySetup.Failed(MemorySetupError.Unconfirmed, 0), radio.session.memorySetup)
+          +        assertTrue(radio.stored.isEmpty())
+          +    }
+          +
+          +    private val downlink = 145_900_000L
+          +    private val uplinkSteps = listOf(437_490_000L, 437_495_000L, 437_500_000L, 437_505_000L, 437_510_000L)
+          +
+          +    private fun radioWithUplinks(others: List<Long> = emptyList()) =
+          +        Radio(mapOf(0 to others + List(5) { downlink })).apply { uplinks = mapOf(0 to others + uplinkSteps) }
+          +
+          +    @Test
+          +    fun `radio steps through the uplinks as they rise`() {
+          +        val radio = radioWithUplinks()
+          PATCH_END
+
+      - name: Add D878 remote control tests (2 of 2)
+        run: |
+          cat >> /tmp/part13.patch <<'PATCH_END'
+          +        for (offset in -10_400L..10_400L step 100) radio.tick(downlink - offset / 3, 437_500_000L + offset)
+          +        assertEquals(listOf(1, 2, 3, 4), radio.selected)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +        // Each memory is read once, not on every tick
+          +        assertEquals(5, radio.detailRequests)
+          +        assertEquals(uplinkSteps, radio.session.radioZone?.memories?.map { it.transmitHz })
+          +    }
+          +
+          +    @Test
+          +    fun `uplink is held during a transmission and corrected after it`() {
+          +        val radio = radioWithUplinks()
+          +        radio.tick(downlink, 437_490_000L)
+          +        radio.isTransmitting = true
+          +        radio.tick(downlink, 437_496_000L)
+          +        assertTrue(radio.selected.isEmpty())
+          +        radio.isTransmitting = false
+          +        radio.tick(downlink, 437_496_000L)
+          +        assertEquals(listOf(1), radio.selected)
+          +    }
+          +
+          +    @Test
+          +    fun `only memories on the downlink are read in detail`() {
+          +        val radio = radioWithUplinks(others = listOf(146_700_000L, 438_000_000L))
+          +        repeat(3) { radio.tick(downlink, 437_500_000L) }
+          +        assertEquals(5, radio.detailRequests)
+          +        assertEquals(listOf(4), radio.selected)
+          +    }
+          +
+          +    @Test
+          +    fun `memory with another uplink is never selected`() {
+          +        val issDownlink = 437_800_000L
+          +        for ((receive, transmit, uplink) in listOf(
+          +            // Simplex on the downlink, a repeater offset, another satellite's uplink, a missing step
+          +            Triple(issDownlink, issDownlink, 145_990_000L),
+          +            Triple(issDownlink, issDownlink - 5_000_000L, 145_990_000L),
+          +            Triple(issDownlink, 145_850_000L, 145_990_000L),
+          +            Triple(downlink, 437_500_000L, 437_490_000L)
+          +        )) {
+          +            val radio = Radio(mapOf(0 to listOf(146_700_000L, receive)))
+          +            radio.uplinks = mapOf(0 to listOf(146_700_000L, transmit))
+          +            repeat(5) { radio.tick(receive, uplink) }
+          +            assertTrue(radio.selected.isEmpty())
+          +            assertEquals(ReporterStatus.NoUplinkMemory, radio.session.status)
+          +            // The same holds when it was already selected by hand
+          +            radio.slot = 1
+          +            radio.tick(receive, uplink)
+          +            assertEquals(ReporterStatus.NoUplinkMemory, radio.session.status)
+          +        }
+          +    }
+          +
+          +    @Test
+          +    fun `repeater memories with a fixed uplink are followed on either side`() {
+          +        for (side in 0..1) {
+          +            val radio = Radio(mapOf(0 to iss)).apply { uplinks = mapOf(0 to List(5) { 145_990_000L }) }
+          +            radio.mainSide = side
+          +            for (offset in 10_400L downTo -10_400L step 100) {
+          +                radio.tick(437_800_000L + offset, 145_990_000L - offset / 3)
+          +                assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +            }
+          +            assertEquals(listOf(1, 2, 3, 4), radio.selected)
+          +        }
+          +    }
+          +
+          +    @Test
+          +    fun `right uplink wins over a closer downlink`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L, 437_800_000L, 437_805_000L)))
+          +        radio.uplinks = mapOf(0 to listOf(146_700_000L, 437_800_000L, 145_990_000L))
+          +        radio.tick(437_800_000L, 145_990_000L)
+          +        assertEquals(listOf(2), radio.selected)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +    }
+          +
+          +    @Test
+          +    fun `memory that cannot transmit is used to listen only when nothing better exists`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L, downlink)))
+          +        radio.uplinks = mapOf(0 to listOf(146_700_000L, 0L))
+          +        repeat(3) { radio.tick(downlink + 3_000, 437_490_000L) }
+          +        assertEquals(listOf(1), radio.selected)
+          +        assertEquals(ReporterStatus.ReceiveOnly, radio.session.status)
+          +        val both = Radio(mapOf(0 to listOf(downlink, downlink)))
+          +        both.uplinks = mapOf(0 to listOf(0L, 437_490_000L))
+          +        both.tick(downlink, 437_490_000L)
+          +        assertEquals(listOf(1), both.selected)
+          +        assertEquals(ReporterStatus.Tuned, both.session.status)
+          +    }
+          +
+          +    @Test
+          +    fun `radio that is not really on the uplink is reported`() {
+          +        val radio = Radio(mapOf(0 to iss)).apply { uplinks = mapOf(0 to List(5) { 145_990_000L }) }
+          +        radio.tick(437_810_000L, 145_990_000L)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +        radio.isTalkAround = true
+          +        radio.tick(437_810_000L, 145_990_000L)
+          +        assertEquals(ReporterStatus.Mismatch, radio.session.status)
+          +    }
+          +
+          +    @Test
+          +    fun `selection counts only when the radio confirms it`() {
+          +        val radio = Radio(mapOf(0 to iss)).apply { uplinks = mapOf(0 to List(5) { 145_990_000L }) }
+          +        radio.isStuck = true
+          +        repeat(4) { radio.tick(437_800_000L, 145_990_000L) }
+          +        assertEquals(ReporterStatus.RadioBusy, radio.session.status)
+          +        // Once for every tick, not in a loop
+          +        assertEquals(4, radio.selected.size)
+          +        radio.isStuck = false
+          +        radio.tick(437_800_000L, 145_990_000L)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +    }
+          +
+          +    @Test
+          +    fun `uplink memories are stored and then used`() {
+          +        val radio = Radio(mapOf(0 to listOf(146_700_000L)))
+          +        radio.uplinks = mapOf(0 to listOf(146_700_000L))
+          +        radio.tick(downlink, 437_490_000L)
+          +        val memories = uplinkSteps.mapIndexed { index, uplink ->
+          +            RadioMemory("PO-101 ${index + 1}", downlink, uplink, 141.3, RadioPower.High)
+          +        }
+          +        radio.session.createMemories(0, memories)
+          +        repeat(3) { radio.tick(downlink, 437_490_000L) }
+          +        assertEquals(MemorySetup.Done(5), radio.session.memorySetup)
+          +        assertEquals(listOf(1), radio.selected)
+          +        radio.tick(downlink, 437_509_000L)
+          +        assertEquals(listOf(1, 5), radio.selected)
+          +    }
           +}
           PATCH_END
-          git apply --verbose /tmp/part10.patch
+          git apply --verbose /tmp/part13.patch
+
+      - name: Add SO-50 arming (1 of 3)
+        run: |
+          cat > /tmp/part14.patch <<'PATCH_END'
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/ArmingTimer.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/ArmingTimer.kt
+          new file mode 100644
+          index 00000000..7fcd2708
+          --- /dev/null
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/ArmingTimer.kt
+          @@ -0,0 +1,38 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.core.data.framework
+          +
+          +/** Remembers when the arming tone was last sent. Times come from a clock that never goes back. */
+          +class ArmingTimer {
+          +
+          +    private var startedMs: Long? = null
+          +
+          +    fun start(nowMs: Long) {
+          +        startedMs = nowMs
+          +    }
+          +
+          +    /** Null when nothing was sent, or when the satellite has closed its repeater again. */
+          +    fun secondsLeft(nowMs: Long): Int? {
+          +        val elapsedMs = nowMs - (startedMs ?: return null)
+          +        return if (elapsedMs in 0 until TIMER_MS) ((TIMER_MS - elapsedMs) / 1_000L).toInt() else null
+          +    }
+          +
+          +    private companion object {
+          +        const val TIMER_MS = 600_000L
+          +    }
+          +}
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
+          index 23039c3c..fc11ba7c 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BleLink.kt
+          @@ -31,6 +31,7 @@ import android.content.Context
+           import android.os.Build
+           import android.os.SystemClock
+           import android.util.Log
+          +import com.rtbishop.look4sat.core.domain.model.ArmingState
+           import com.rtbishop.look4sat.core.domain.model.BluetoothLeSettings
+           import com.rtbishop.look4sat.core.domain.model.MemorySetup
+           import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          @@ -58,7 +59,7 @@ class BleLink(
+               private val outbox = BleOutbox()
+               private val lock = Any()
+               private val session = settings.radioCode.takeIf { it.isNotBlank() }
+          -        ?.let { code -> D878Session(radioCodeToKey(code) ?: ByteArray(0), ::sendRequest) }
+          +        ?.let { code -> D878Session(radioCodeToKey(code) ?: ByteArray(0), armingTimer, ::sendRequest) }
+               private var gatt: BluetoothGatt? = null
+               private var characteristic: BluetoothGattCharacteristic? = null
+               private var foundCharacteristic: BluetoothGattCharacteristic? = null
+          @@ -75,6 +76,9 @@ class BleLink(
+               private val _memorySetup = MutableStateFlow<MemorySetup?>(null)
+               val memorySetup: StateFlow<MemorySetup?> = _memorySetup
+           
+          +    private val _arming = MutableStateFlow<ArmingState?>(null)
+          +    val arming: StateFlow<ArmingState?> = _arming
+          +
+               /** Sends [text], or keeps the radio on [frequencyHz] and [uplinkHz] when it is under remote control. */
+               fun send(text: String, frequencyHz: Long, uplinkHz: Long? = null) {
+                   synchronized(lock) {
+          @@ -96,6 +100,7 @@ class BleLink(
+                               publish(session)
+                           }
+                       }
+          +            _arming.value = session?.armingAt(now)
+                       // Android may take many seconds to report a device that went out of range
+                       writeStartedMs?.let {
+                           if (now - it >= REPLY_TIMEOUT_MS) _status.value = ReporterStatus.NoReply
+          @@ -111,6 +116,14 @@ class BleLink(
+                   }
+               }
+           
+          +    fun setArming(isOn: Boolean) {
+          +        synchronized(lock) {
+          +            if (session == null) return
+          +            session.setArming(isOn)
+          +            _arming.value = session.armingAt(SystemClock.elapsedRealtime())
+          +        }
+          +    }
+          +
+               fun close() {
+                   synchronized(lock) {
+                       isClosed = true
+          @@ -199,6 +212,7 @@ class BleLink(
+                   _status.value = session.status
+                   _radioZone.value = session.radioZone
+                   _memorySetup.value = session.memorySetup
+          +        _arming.value = session.armingAt(SystemClock.elapsedRealtime())
+               }
+           
+               // Called on a system thread. Events from a connection that was already released are ignored.
+          @@ -310,6 +324,8 @@ class BleLink(
+               }
+           
+               private companion object {
+          +        // Shared, because leaving the Radar screen closes the link but does not stop the satellite's timer
+          +        val armingTimer = ArmingTimer()
+                   const val RETRY_DELAY_MS = 5_000L
+                   const val REPLY_TIMEOUT_MS = 3_000L
+                   const val SETUP_TIMEOUT_MS = 15_000L
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
+          index d66eff67..0e05f06f 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/BluetoothReporter.kt
+          @@ -20,6 +20,7 @@ package com.rtbishop.look4sat.core.data.framework
+           import android.bluetooth.BluetoothManager
+           import android.bluetooth.BluetoothSocket
+           import android.util.Log
+          +import com.rtbishop.look4sat.core.domain.model.ArmingState
+           import com.rtbishop.look4sat.core.domain.model.MemorySetup
+           import com.rtbishop.look4sat.core.domain.model.RadioMemory
+           import com.rtbishop.look4sat.core.domain.model.RadioZone
+          @@ -46,6 +47,7 @@ class BluetoothReporter(
+               override val status: Flow<ReporterStatus?> = frequencyLink?.status ?: emptyFlow()
+               override val radioZone: Flow<RadioZone?> = frequencyLink?.radioZone ?: emptyFlow()
+               override val memorySetup: Flow<MemorySetup?> = frequencyLink?.memorySetup ?: emptyFlow()
+          +    override val arming: Flow<ArmingState?> = frequencyLink?.arming ?: emptyFlow()
+           
+               private val tag = "BTReporter"
+               private val sppId: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
+          @@ -93,6 +95,10 @@ class BluetoothReporter(
+                   reporterScope.launch { frequencyLink?.createMemories(zoneId, memories) }
+               }
+           
+          +    override fun setArming(isOn: Boolean) {
+          +        frequencyLink?.setArming(isOn)
+          +    }
+          +
+               override fun close() {
+                   frequencyLink?.close()
+               }
+          diff --git a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt
+          index 62deb208..4969646b 100644
+          --- a/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt
+          +++ b/core/data/src/main/java/com/rtbishop/look4sat/core/data/framework/D878Session.kt
+          @@ -17,11 +17,14 @@
+            */
+           package com.rtbishop.look4sat.core.data.framework
+           
+          +import com.rtbishop.look4sat.core.domain.model.ArmingState
+          +import com.rtbishop.look4sat.core.domain.model.ArmingStep
+           import com.rtbishop.look4sat.core.domain.model.MemorySetup
+           import com.rtbishop.look4sat.core.domain.model.MemorySetupError
+           import com.rtbishop.look4sat.core.domain.model.RadioMemory
+           import com.rtbishop.look4sat.core.domain.model.RadioZone
+           import com.rtbishop.look4sat.core.domain.model.StoredMemory
+          +import com.rtbishop.look4sat.core.domain.predict.isArmingMemory
+           import com.rtbishop.look4sat.core.domain.repository.ReporterStatus
+           import kotlin.math.abs
+           import kotlin.math.roundToInt
+          @@ -31,14 +34,25 @@ import kotlin.math.roundToInt
+            * The firmware cannot be given a frequency, but it can select a saved memory without writing to the
+            * codeplug. So this reads the memories in the zone chosen on the radio and keeps the one with the
+            * nearest frequencies selected. A memory that could transmit off the uplink is never selected.
+          + * Neither is one that arms a satellite, except while [setArming] asks for it.
+            * It writes to the codeplug only in [createMemories]. Protocol: docs/remote.md in mcdaniel67/anytone878_kitchen.
+            *
+            * One request is outstanding at a time. Not thread-safe.
+            */
+          -class D878Session(private val key: ByteArray, private val write: (ByteArray) -> Unit) {
+          +class D878Session(
+          +    private val key: ByteArray,
+          +    private val armingTimer: ArmingTimer = ArmingTimer(),
+          +    private val write: (ByteArray) -> Unit
+          +) {
+           
+               /** The list of memories leaves out the transmit frequency, which is read when a memory is in range. */
+          -    private class Memory(val slot: Int, val channelId: Int, val frequencyHz: Long, var transmitHz: Long? = null)
+          +    private class Memory(
+          +        val slot: Int,
+          +        val channelId: Int,
+          +        val frequencyHz: Long,
+          +        val isArming: Boolean,
+          +        var transmitHz: Long? = null
+          +    )
+           
+               private val decoder = KissDecoder { type, body -> if (type == COMMAND_FRAME) onReply(body) }
+               private val memories = mutableListOf<Memory>()
+          @@ -57,6 +71,10 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+               private var missedReplies = 0
+               private var isOpen = false
+           
+          +    // Null unless the radio should be on its arming memory
+          +    private var armingStep: ArmingStep? = null
+          +    private var armingSinceMs = 0L
+          +
+               // Memories still to be added, and where to
+               private val toCreate = ArrayDeque<RadioMemory>()
+               private var createZone = NONE
+          @@ -76,6 +94,19 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+               var status = ReporterStatus.SigningIn
+                   private set
+           
+          +    /** Read this at any time, as the timer runs on without a connection. */
+          +    fun armingAt(nowMs: Long): ArmingState? {
+          +        val step = if (radioZone == null || findArmingMemory() == null) null else armingStep ?: ArmingStep.Ready
+          +        val secondsLeft = armingTimer.secondsLeft(nowMs)
+          +        return if (step == null && secondsLeft == null) null else ArmingState(step, secondsLeft)
+          +    }
+          +
+          +    /** Takes effect with the next [tick]. The operator has to press PTT, this never transmits. */
+          +    fun setArming(isOn: Boolean) {
+          +        if (isOn && armingStep != null) return
+          +        armingStep = if (isOn && findArmingMemory() != null) ArmingStep.Selecting else null
+          +    }
+          +
+               /** Starts over on a new connection. */
+               fun reset() {
+                   if (toCreate.isNotEmpty()) endSetup(MemorySetupError.Unconfirmed)
+          @@ -84,6 +115,7 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+                   request = null
+                   missedReplies = 0
+                   isOpen = false
+          +        armingStep = null
+                   status = ReporterStatus.SigningIn
+               }
+           
+          @@ -195,7 +227,11 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+                       toCreate.isNotEmpty() -> if (isTransmitting) onCreateRefused(RESULT_BUSY) else createNext()
+                       else -> {
+                           val unread = if (uplinkHz == null) null else memories.find { isReceivable(it) && it.transmitHz == null }
+          -                if (unread == null) selectNearest(isTransmitting) else sendFor('I', unread)
+          +                when {
+          +                    unread != null -> sendFor('I', unread)
+          +                    armingStep != null -> selectArming(isTransmitting)
+          +                    else -> selectNearest(isTransmitting)
+          +                }
+                       }
+                   }
+               }
+          @@ -216,7 +252,7 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+                   send('S')
+               }
+           
+          -    private fun describeMemories() = memories.map { StoredMemory(it.frequencyHz, it.transmitHz) }
+          +    private fun describeMemories() = memories.map { StoredMemory(it.frequencyHz, it.transmitHz, it.isArming) }
+           
+               private fun readMemories() {
+                   status = ReporterStatus.ReadingZone
+          @@ -234,7 +270,8 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+                       memories += Memory(
+                           slot = body.byteAt(row),
+                           channelId = body.byteAt(row + 1) or (body.byteAt(row + 2) shl 8),
+          -                frequencyHz = body.frequencyAt(row + 4)
+          +                frequencyHz = body.frequencyAt(row + 4),
+          +                isArming = isArmingMemory(body.nameAt(row + 8))
+                       )
+                   }
+                   // A cursor that does not advance would never end
+          @@ -246,7 +283,7 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+               private fun onZoneName(body: ByteArray) {
+                   if (body.byteAt(2) != RESULT_OK) return onRefused(body.byteAt(2))
+                   val isFound = body.size >= 7 + NAME_SIZE && body.byteAt(5) > 0 && body.byteAt(6) == zone
+          -        val name = if (isFound) String(body, 7, NAME_SIZE, Charsets.ISO_8859_1).substringBefore('\u0000').trim() else ""
+          +        val name = if (isFound) body.nameAt(7) else ""
+                   radioZone = RadioZone(zone, name, describeMemories())
+                   send('S')
+               }
+          @@ -310,8 +347,46 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+           
+               private fun littleEndian(value: Long, size: Int) = ByteArray(size) { (value shr 8 * it).toByte() }
+           
+          +    /** Its uplink must be known to be right. The tone cannot be checked, as the radio does not report it. */
+          +    private fun findArmingMemory(): Memory? {
+          +        if (uplinkHz == null) return null
+          +        return memories.filter { it.isArming && isReceivable(it) && isUplinkRight(it.transmitHz) }.minByOrNull(::offset)
+          +    }
+          +
+          +    private fun selectArming(isTransmitting: Boolean) {
+          +        val memory = findArmingMemory()
+          +        if (memory == null) {
+          +            // Another satellite or zone was chosen
+          +            armingStep = null
+          +            return selectNearest(isTransmitting)
+          +        }
+          +        val previous = armingStep
+          +        status = ReporterStatus.Arming
+          +        if (activeSlot != memory.slot) {
+          +            armingStep = ArmingStep.Selecting
+          +            if (isTransmitting || isConfirming) status = ReporterStatus.RadioBusy else sendFor('M', memory)
+          +            return
+          +        }
+          +        if (checkRadio(memory) != ReporterStatus.Tuned) {
+          +            armingStep = ArmingStep.WrongUplink
+          +            status = ReporterStatus.Mismatch
+          +            return
+          +        }
+          +        val wasTransmitting = previous == ArmingStep.Transmitting || previous == ArmingStep.ReleasePtt
+          +        if (isTransmitting && !wasTransmitting) {
+          +            armingSinceMs = nowMs
+          +            armingTimer.start(nowMs)
+          +        }
+          +        armingStep = when {
+          +            isTransmitting && nowMs - armingSinceMs >= ARMING_TONE_MS -> ArmingStep.ReleasePtt
+          +            isTransmitting -> ArmingStep.Transmitting
+          +            wasTransmitting || previous == ArmingStep.Sent -> ArmingStep.Sent
+          +            else -> ArmingStep.HoldPtt
+          +        }
+          +    }
+          +
+               private fun selectNearest(isTransmitting: Boolean) {
+          -        val receivable = memories.filter(::isReceivable)
+          +        val receivable = memories.filter { !it.isArming && isReceivable(it) }
+                   // A memory that cannot transmit is a safe way to listen when none has the right uplink
+                   val candidates = receivable.filter { isUplinkRight(it.transmitHz) }
+                       .ifEmpty { receivable.filter { it.transmitHz == RECEIVE_ONLY } }
+          @@ -382,6 +457,9 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+           
+               private fun ByteArray.byteAt(index: Int): Int = this[index].toInt() and 0xFF
+           
+          +    private fun ByteArray.nameAt(index: Int): String =
+          +        String(this, index, NAME_SIZE, Charsets.ISO_8859_1).substringBefore('\u0000').trim()
+          +
+               /** The radio counts in units of 10 Hz. */
+               private fun ByteArray.frequencyAt(index: Int): Long =
+                   (0..3).fold(0L) { sum, i -> sum or (byteAt(index + i).toLong() shl 8 * i) } * 10
+          @@ -398,6 +476,9 @@ class D878Session(private val key: ByteArray, private val write: (ByteArray) ->
+                   const val MAX_CREATE_REFUSALS = 20
+                   const val SETUP_RESULT_MS = 20_000L
+           
+          +        /** SO-50 needs two seconds of tone. The first poll that sees the transmission comes after it began. */
+          +        const val ARMING_TONE_MS = 2_000L
+          +
+                   /** Covers the largest Doppler shift of the ISS on 70 cm when only the centre channel is saved. */
+                   const val MAX_OFFSET_HZ = 12_000L
+           
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/RadioMemory.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/RadioMemory.kt
+          index e33af1e5..6158bc9f 100644
+          --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/RadioMemory.kt
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/model/RadioMemory.kt
+          @@ -21,7 +21,16 @@ package com.rtbishop.look4sat.core.domain.model
+           data class RadioZone(val id: Int, val name: String, val memories: List<StoredMemory>)
+           
+           /** [transmitHz] is null until it has been read, and 0 for a memory that only receives. */
+          -data class StoredMemory(val receiveHz: Long, val transmitHz: Long? = null)
+          +data class StoredMemory(val receiveHz: Long, val transmitHz: Long? = null, val isArming: Boolean = false)
+          +
+          +/** What the operator has to do next to start the timer of a satellite that needs a separate tone. */
+          PATCH_END
+
+      - name: Add SO-50 arming (2 of 3)
+        run: |
+          cat >> /tmp/part14.patch <<'PATCH_END'
+          +enum class ArmingStep { Ready, Selecting, HoldPtt, Transmitting, ReleasePtt, Sent, WrongUplink }
+          +
+          +/**
+          + * [step] is null when the zone has no memory for this. [secondsLeft] counts from the last arming
+          + * transmission of this radio, so it is only an estimate: nothing confirms that the satellite heard it.
+          + */
+          +data class ArmingState(val step: ArmingStep?, val secondsLeft: Int?)
+           
+           /** An FM memory to add to a radio. It only receives when [transmitHz] is null. */
+           data class RadioMemory(
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MemoryPlan.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MemoryPlan.kt
+          index 5479508e..ab9067e9 100644
+          --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MemoryPlan.kt
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/predict/MemoryPlan.kt
+          @@ -29,6 +29,10 @@ const val MAX_TONE_HZ = 254.1
+           private const val UHF_START_HZ = 300_000_000L
+           private const val STEPS_EACH_SIDE = 2
+           private const val MEMORY_NAME_LENGTH = 16
+          +private const val ARMING_LABEL = "ARM"
+          +private const val SO50_CATNUM = 27607
+          +private const val SO50_UPLINK_HZ = 145_850_000L
+          +private const val SO50_ARMING_TONE_HZ = 74.4
+           private const val ISS_CATNUM = 25544
+           private const val ISS_REPEATER_UPLINK_HZ = 145_990_000L
+           private const val ISS_REPEATER_TONE_HZ = 67.0
+          @@ -43,8 +47,26 @@ private val toneInText = Regex("""\b(?:CTCSS|PL\b|tone)\D{0,12}(\d{2,3}(?:\.\d)?
+           private val toneBeforeText = Regex("""(?<![\d.])(\d{2,3}(?:\.\d)?)\s*Hz\s*(?:CTCSS|PL|tone)""", RegexOption.IGNORE_CASE)
+           private val nameInParentheses = Regex("""\(([A-Z]{2,5}-\d{1,3}[A-Z]?)\)""")
+           
+          -/** [transmitHz] is null for a memory that only receives. */
+          -data class PlannedMemory(val name: String, val receiveHz: Long, val transmitHz: Long?)
+          +/**
+          + * [transmitHz] is null for a memory that only receives. [armingToneHz] is set for the one that starts
+          + * the satellite's timer, and replaces the access tone there.
+          + */
+          +data class PlannedMemory(
+          +    val name: String,
+          +    val receiveHz: Long,
+          +    val transmitHz: Long?,
+          +    val armingToneHz: Double? = null
+          +)
+          +
+          +/** The tone that starts the timer of SO-50, whose repeater is silent until then. */
+          +fun SatRadio.armingTone(): Double? =
+          +    SO50_ARMING_TONE_HZ.takeIf { catnum == SO50_CATNUM && uplinkLow == SO50_UPLINK_HZ && canPlanMemories() }
+          +
+          +/**
+          + * An arming memory has the same frequencies as a normal one, and the radio does not report its tone.
+          + * Only the name tells them apart.
+          + */
+          +fun isArmingMemory(name: String): Boolean = name.trim().endsWith(" $ARMING_LABEL", ignoreCase = true)
+           
+           /**
+            * True for a single FM channel that fixed memories can follow. When both directions are on UHF, each
+          @@ -79,7 +101,7 @@ fun SatRadio.planMemories(prefix: String): List<PlannedMemory> {
+                   downlink < UHF_START_HZ -> listOf(PlannedMemory(prefix, downlink, uplink))
+                   else -> steps.mapIndexed { index, step ->
+                       PlannedMemory(names[index], downlink + step * CHANNEL_STEP_HZ, uplink)
+          -        }
+          +        } + listOfNotNull(armingTone()?.let { PlannedMemory("$prefix $ARMING_LABEL", downlink, uplink, it) })
+               }
+           }
+           
+          @@ -92,7 +114,7 @@ private fun stepNames(prefix: String): List<String> {
+           /** True when one of the [existing] memories already serves this step in both directions. */
+           fun PlannedMemory.isCoveredBy(existing: List<StoredMemory>): Boolean = existing.any {
+               val isTransmitMatching = transmitHz == null || isWithinStep(it.transmitHz, transmitHz)
+          -    isWithinStep(it.receiveHz, receiveHz) && isTransmitMatching
+          +    it.isArming == (armingToneHz != null) && isWithinStep(it.receiveHz, receiveHz) && isTransmitMatching
+           }
+           
+           /** False while it is not yet known whether the [existing] memories have the uplinks of this plan. */
+          diff --git a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
+          index 79a820bb..ad5c3726 100644
+          --- a/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
+          +++ b/core/domain/src/main/java/com/rtbishop/look4sat/core/domain/repository/IReporterRepo.kt
+          @@ -17,6 +17,7 @@
+            */
+           package com.rtbishop.look4sat.core.domain.repository
+           
+          +import com.rtbishop.look4sat.core.domain.model.ArmingState
+           import com.rtbishop.look4sat.core.domain.model.MemorySetup
+           import com.rtbishop.look4sat.core.domain.model.RadioMemory
+           import com.rtbishop.look4sat.core.domain.model.RadioZone
+          @@ -29,7 +30,7 @@ enum class ReporterStatus {
+           
+               // Remote control of an AnyTone D878
+               SigningIn, WrongCode, Unsupported, TncModeOn, MemoryModeNeeded, ReadingZone, NoMemory, NoUplinkMemory, Mismatch, RadioBusy,
+          -    ReceiveOnly, Tuned
+          +    ReceiveOnly, Arming, Tuned
+           }
+           
+           interface IReporter {
+          @@ -47,6 +48,12 @@ interface IReporter {
+               /** Adds [memories] to the end of the zone, which must still be the one selected on the radio. */
+               fun createMemories(zoneId: Int, memories: List<RadioMemory>) = Unit
+           
+          +    /** Null while there is nothing to arm with and no timer to show. */
+          +    val arming: Flow<ArmingState?> get() = emptyFlow()
+          +
+          +    /** Moves a radio to its arming memory, or back to following the satellite. It never transmits. */
+          +    fun setArming(isOn: Boolean) = Unit
+          +
+               /** Releases a connection that would otherwise keep the device busy. */
+               fun close() = Unit
+           }
+          diff --git a/core/presentation/src/main/res/values/strings.xml b/core/presentation/src/main/res/values/strings.xml
+          index e46b5d98..f00ead13 100644
+          --- a/core/presentation/src/main/res/values/strings.xml
+          +++ b/core/presentation/src/main/res/values/strings.xml
+          @@ -142,6 +142,17 @@
+               <string name="radar_cue_vibrate">Alert: vibrate</string>
+               <string name="radar_cue_beep">Alert: vibrate + beep</string>
+               <string name="radar_cue_silent">Alert: off</string>
+          +    <string name="radar_arm_button">Arm SO-50</string>
+          +    <string name="radar_arm_return">Back to tracking</string>
+          +    <string name="radar_arm_ready">Arm only if the repeater is silent</string>
+          +    <string name="radar_arm_selecting">Changing to the arming channel, don\'t transmit yet</string>
+          +    <string name="radar_arm_hold">Hold PTT until this says release</string>
+          +    <string name="radar_arm_transmitting">Transmitting, keep holding PTT</string>
+          +    <string name="radar_arm_release">Release PTT</string>
+          +    <string name="radar_arm_sent">Tone sent, go back to tracking</string>
+          +    <string name="radar_arm_wrong_uplink">Don\'t transmit, the radio isn\'t on the arming uplink</string>
+          +    <string name="radar_arm_timer">About %1$s left, if SO-50 heard you</string>
+          +    <string name="radar_mem_arming">Arming only, transmit tone %1$s Hz</string>
+               <string name="radar_mem_button">Add channels</string>
+               <string name="radar_mem_title">Add channels</string>
+               <string name="radar_mem_zone">Zone selected on the radio: %1$s</string>
+          @@ -186,6 +197,7 @@
+               <string name="radar_le_mismatch">Bluetooth LE: don\'t transmit, the radio\'s frequencies don\'t match the satellite</string>
+               <string name="radar_le_receive_only">Bluetooth LE: listening on a receive-only channel</string>
+               <string name="radar_le_radio_busy">Bluetooth LE: radio busy, waiting</string>
+          +    <string name="radar_le_arming">Bluetooth LE: tracking paused for arming</string>
+               <string name="radar_le_tuned">Bluetooth LE: radio matches the satellite</string>
+               <string name="radar_doppler_tx_hint">Enter TX freq (MHz)</string>
+               <string name="radar_doppler_rx_hint">Enter RX freq (MHz)</string>
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/ArmingCard.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/ArmingCard.kt
+          new file mode 100644
+          index 00000000..9076dc0e
+          --- /dev/null
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/ArmingCard.kt
+          @@ -0,0 +1,75 @@
+          +/*
+          + * Look4Sat. Amateur radio satellite tracker and pass predictor.
+          + * Copyright (C) 2019-2026 Arty Bishop and contributors.
+          + *
+          + * This program is free software: you can redistribute it and/or modify
+          + * it under the terms of the GNU General Public License as published by
+          + * the Free Software Foundation, either version 3 of the License, or
+          + * (at your option) any later version.
+          + *
+          + * This program is distributed in the hope that it will be useful,
+          + * but WITHOUT ANY WARRANTY; without even the implied warranty of
+          + * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+          + * GNU General Public License for more details.
+          + *
+          + * You should have received a copy of the GNU General Public License
+          + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+          + */
+          +package com.rtbishop.look4sat.feature.radar
+          +
+          +import androidx.compose.foundation.layout.Arrangement
+          +import androidx.compose.foundation.layout.Column
+          +import androidx.compose.foundation.layout.Row
+          +import androidx.compose.foundation.layout.fillMaxWidth
+          +import androidx.compose.foundation.layout.padding
+          +import androidx.compose.material3.ElevatedCard
+          +import androidx.compose.material3.Text
+          +import androidx.compose.runtime.Composable
+          +import androidx.compose.ui.Alignment
+          +import androidx.compose.ui.Modifier
+          +import androidx.compose.ui.res.stringResource
+          +import androidx.compose.ui.text.font.FontWeight
+          +import androidx.compose.ui.unit.dp
+          +import androidx.compose.ui.unit.sp
+          +import com.rtbishop.look4sat.core.domain.model.ArmingState
+          +import com.rtbishop.look4sat.core.domain.model.ArmingStep
+          +import com.rtbishop.look4sat.core.presentation.CardButton
+          +import com.rtbishop.look4sat.core.presentation.R
+          +import java.util.Locale
+          +
+          +/** Guides the operator through starting the timer of SO-50. The radio transmits only when PTT is pressed. */
+          +@Composable
+          +internal fun ArmingCard(arming: ArmingState, isEnabled: Boolean, onSetArming: (Boolean) -> Unit) {
+          +    val step = arming.step
+          +    val textId = when (step) {
+          +        ArmingStep.Ready -> R.string.radar_arm_ready
+          +        ArmingStep.Selecting -> R.string.radar_arm_selecting
+          +        ArmingStep.HoldPtt -> R.string.radar_arm_hold
+          +        ArmingStep.Transmitting -> R.string.radar_arm_transmitting
+          +        ArmingStep.ReleasePtt -> R.string.radar_arm_release
+          +        ArmingStep.Sent -> R.string.radar_arm_sent
+          +        ArmingStep.WrongUplink -> R.string.radar_arm_wrong_uplink
+          +        null -> null
+          +    }
+          +    val isActive = step != null && step != ArmingStep.Ready
+          +    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+          +        Row(
+          +            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          +            verticalAlignment = Alignment.CenterVertically,
+          +            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+          +        ) {
+          +            Column(modifier = Modifier.weight(1f)) {
+          +                val weight = if (isActive) FontWeight.Bold else FontWeight.Normal
+          +                textId?.let { Text(text = stringResource(it), fontSize = 14.sp, fontWeight = weight) }
+          +                arming.secondsLeft?.let { seconds ->
+          +                    val time = String.format(Locale.ENGLISH, "%d:%02d", seconds / 60, seconds % 60)
+          +                    Text(text = stringResource(R.string.radar_arm_timer, time), fontSize = 14.sp)
+          +                }
+          +            }
+          +            if (step != null && isEnabled) {
+          +                val buttonId = if (isActive) R.string.radar_arm_return else R.string.radar_arm_button
+          +                CardButton(onClick = { onSetArming(!isActive) }, text = stringResource(buttonId))
+          +            }
+          +        }
+          +    }
+          +}
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/MemorySetupDialog.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/MemorySetupDialog.kt
+          index 8592e507..bbd62eef 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/MemorySetupDialog.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/MemorySetupDialog.kt
+          @@ -72,7 +72,11 @@ internal fun MemorySetupDialog(
+                   onCancel = onDismiss,
+                   onAccept = {
+                       if (prefix.isNotBlank() && isToneValid) {
+          -                onCreate(missing.map { RadioMemory(it.name, it.receiveHz, it.transmitHz, parseTone(tone), power) })
+          +                onCreate(
+          +                    missing.map {
+          +                        RadioMemory(it.name, it.receiveHz, it.transmitHz, it.armingToneHz ?: parseTone(tone), power)
+          +                    }
+          +                )
+                       }
+                   }
+               ) {
+          @@ -107,6 +111,9 @@ internal fun MemorySetupDialog(
+                               ?: stringResource(R.string.radar_mem_receive_only)
+                           Column {
+                               Text(memory.name)
+          +                    memory.armingToneHz?.let {
+          +                        Text(text = stringResource(R.string.radar_mem_arming, it.toString()), fontSize = 14.sp)
+          +                    }
+                               Text(
+                                   text = when {
+                                       !isCovered -> stringResource(R.string.radar_mem_receive, receive, transmit)
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          index 2e3334be..d2863d0b 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarScreen.kt
+          @@ -74,6 +74,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
+           import com.rtbishop.look4sat.core.domain.model.MemorySetup
+           import com.rtbishop.look4sat.core.domain.model.MemorySetupError
+           import com.rtbishop.look4sat.core.domain.predict.OrbitalPos
+          +import com.rtbishop.look4sat.core.domain.predict.armingTone
+           import com.rtbishop.look4sat.core.domain.predict.canCompareUplinks
+           import com.rtbishop.look4sat.core.domain.predict.canPlanMemories
+           import com.rtbishop.look4sat.core.domain.predict.planMemories
+          @@ -201,6 +202,9 @@ private fun RadarScreen(
+                   uiState.bluetoothStatus?.let { status ->
+                       BluetoothStatusCard(status, uiState.memorySetup, canAddMemories) { isMemorySetupOpen = true }
+                   }
+          +        uiState.arming?.takeIf { plannedRadio?.armingTone() != null }?.let { arming ->
+          +            ArmingCard(arming, uiState.memorySetup !is MemorySetup.Writing) { onAction(RadarAction.SetArming(it)) }
+          +        }
+                   if (isMemorySetupOpen && canAddMemories && plannedRadio != null && radioZone != null) {
+                       // A different zone or transceiver starts over with its own suggestions
+                       key(radioZone.id, plannedRadio.uuid) {
+          @@ -254,6 +258,7 @@ private fun BluetoothStatusCard(
+                   ReporterStatus.Mismatch -> R.string.radar_le_mismatch
+                   ReporterStatus.ReceiveOnly -> R.string.radar_le_receive_only
+                   ReporterStatus.RadioBusy -> R.string.radar_le_radio_busy
+          +        ReporterStatus.Arming -> R.string.radar_le_arming
+                   ReporterStatus.Tuned -> R.string.radar_le_tuned
+               }
+               val dotColor = when (status) {
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          index bac1942f..fb88ff33 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarState.kt
+          @@ -17,6 +17,7 @@
+            */
+           package com.rtbishop.look4sat.feature.radar
+           
+          +import com.rtbishop.look4sat.core.domain.model.ArmingState
+           import com.rtbishop.look4sat.core.domain.model.MemorySetup
+           import com.rtbishop.look4sat.core.domain.model.RadioMemory
+           import com.rtbishop.look4sat.core.domain.model.RadioZone
+          @@ -76,7 +77,8 @@ data class RadarState(
+               val calculatorOffsetKHz: String = "",
+               val bluetoothStatus: ReporterStatus? = null,
+               val radioZone: RadioZone? = null,
+          -    val memorySetup: MemorySetup? = null
+          +    val memorySetup: MemorySetup? = null,
+          +    val arming: ArmingState? = null
+           )
+           
+           enum class SstvStatus { Idle, Recording }
+          @@ -96,6 +98,8 @@ sealed interface RadarAction {
+               data class SelectTransmitter(val uuid: String) : RadarAction
+               data class CreateMemories(val zoneId: Int, val memories: List<RadioMemory>) : RadarAction
+           
+          +    data class SetArming(val isOn: Boolean) : RadarAction
+          +
+               // Radio control actions
+               data class SetTxFrequency(val frequencyHz: Long) : RadarAction
+               data class AdjustTxFrequency(val deltaHz: Long) : RadarAction
+          diff --git a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          index 9bab3496..7c202631 100644
+          --- a/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          +++ b/feature/radar/src/main/java/com/rtbishop/look4sat/feature/radar/RadarViewModel.kt
+          @@ -126,6 +126,9 @@ class RadarViewModel(
+                   viewModelScope.launch {
+                       bluetoothReporter.memorySetup.collect { setup -> _uiState.update { it.copy(memorySetup = setup) } }
+                   }
+          +        viewModelScope.launch {
+          +            bluetoothReporter.arming.collect { arming -> _uiState.update { it.copy(arming = arming) } }
+          +        }
+               }
+           
+               // Starts sensor collection if not already running.
+          @@ -344,6 +347,7 @@ class RadarViewModel(
+                                   )
+                               )
+                           }
+          +                bluetoothReporter.setArming(false)
+          PATCH_END
+
+      - name: Add SO-50 arming (3 of 3)
+        run: |
+          cat >> /tmp/part14.patch <<'PATCH_END'
+                           // Only update the tracking service when selecting a different transponder to
+                           // avoid resetting a user-adjusted TX base on re-expand
+                           if (!isTogglingOff) {
+          @@ -351,6 +355,7 @@ class RadarViewModel(
+                           }
+                       }
+                       is RadarAction.CreateMemories -> bluetoothReporter.createMemories(action.zoneId, action.memories)
+          +            is RadarAction.SetArming -> bluetoothReporter.setArming(action.isOn)
+                       is RadarAction.SetTxFrequency -> trackingService.setTxBaseFrequency(action.frequencyHz)
+                       is RadarAction.AdjustTxFrequency -> trackingService.adjustTxBaseFrequency(action.deltaHz)
+                       is RadarAction.SetCtcssTone -> trackingService.setCtcssTone(action.toneHz)
+          PATCH_END
+          git apply --verbose /tmp/part14.patch
+
+      - name: Add SO-50 arming tests
+        run: |
+          cat > /tmp/part15.patch <<'PATCH_END'
+          diff --git a/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt
+          index 91524efd..45e1e247 100644
+          --- a/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt
+          +++ b/core/data/src/test/java/com/rtbishop/look4sat/core/data/framework/D878SessionTest.kt
+          @@ -17,6 +17,8 @@
+            */
+           package com.rtbishop.look4sat.core.data.framework
+           
+          +import com.rtbishop.look4sat.core.domain.model.ArmingState
+          +import com.rtbishop.look4sat.core.domain.model.ArmingStep
+           import com.rtbishop.look4sat.core.domain.model.MemorySetup
+           import com.rtbishop.look4sat.core.domain.model.MemorySetupError
+           import com.rtbishop.look4sat.core.domain.model.RadioMemory
+          @@ -37,6 +39,8 @@ class D878SessionTest {
+               private inner class Radio(var zones: Map<Int, List<Long>>) {
+                   /** Transmit frequencies by zone, 0 for receive only. The receive frequency is used when absent. */
+                   var uplinks = mapOf<Int, List<Long>>()
+          +        var names = mapOf<Int, List<String>>()
+          +        val timer = ArmingTimer()
+                   var detailRequests = 0
+                   var zone = 0
+                   var slot = 0
+          @@ -58,7 +62,7 @@ class D878SessionTest {
+                   var now = 0L
+                   private val outgoing = ArrayDeque<ByteArray>()
+                   private val decoder = KissDecoder { _, body -> receive(body) }
+          -        val session = D878Session(key) { decoder.feed(it) }
+          +        val session = D878Session(key, timer) { decoder.feed(it) }
+           
+                   fun tick(targetHz: Long, uplinkHz: Long? = null) {
+                       now += 1000
+          @@ -82,6 +86,9 @@ class D878SessionTest {
+                       return if (mainSide == 1) other + main else main + other
+                   }
+           
+          +        private fun nameOf(zone: Int, slot: Int) =
+          +            names[zone]?.getOrNull(slot).orEmpty().toByteArray().copyOf(16).map { it.toInt() }
+          +
+                   private fun receive(body: ByteArray) {
+                       requests++
+                       if (isSilent) return
+          @@ -104,7 +111,7 @@ class D878SessionTest {
+                               val isLast = next >= zones.getValue(fields[0]).size
+                               val rows = page.flatMap { (index, frequency) ->
+                                   val row = listOf(index) + number(firstChannelId + index.toLong(), 2).toList() + 0 +
+          -                            number(frequency / 10, 4).toList() + List(20) { 0 }
+          +                            number(frequency / 10, 4).toList() + nameOf(fields[0], index) + List(4) { 0 }
+                                   row
+                               }
+                               reply('C'.code, 0, fields[0], fields[1], if (isLast) 0xFF else next, page.size, *rows.toIntArray())
+          @@ -132,6 +139,8 @@ class D878SessionTest {
+                                   val uplink = (0..3).sumOf { fields[23 + it].toLong() shl 8 * it } * 10
+                                   val known = zones.getValue(fields[0]).indices.map { uplinks[fields[0]]?.getOrNull(it) ?: 0L }
+                                   uplinks = uplinks + (fields[0] to known + uplink)
+          +                        val name = String(ByteArray(16) { fields[3 + it].toByte() }).substringBefore('\u0000')
+          +                        names = names + (fields[0] to zones.getValue(fields[0]).indices.map { names[fields[0]]?.getOrNull(it).orEmpty() } + name)
+                                   zones = zones + (fields[0] to zones.getValue(fields[0]) + frequency)
+                               }
+                               val slot = zones.getValue(fields[0]).lastIndex
+          @@ -490,4 +499,169 @@ class D878SessionTest {
+                   radio.tick(downlink, 437_509_000L)
+                   assertEquals(listOf(1, 5), radio.selected)
+               }
+          +
+          +    private val so50 = 436_795_000L
+          +    private val so50Uplink = 145_850_000L
+          +
+          +    /** The arming memory comes first, where a comparison of frequencies alone would pick it. */
+          +    private fun so50Radio(armingUplink: Long = so50Uplink) =
+          +        Radio(mapOf(0 to listOf(so50) + listOf(10_000L, 5_000L, 0L, -5_000L, -10_000L).map { so50 + it })).apply {
+          +            uplinks = mapOf(0 to listOf(armingUplink) + List(5) { so50Uplink })
+          +            names = mapOf(0 to listOf("SO-50 ARM", "SO-50 AOS", "SO-50 Approach", "SO-50 Overhead", "SO-50 Depart", "SO-50 LOS"))
+          +        }
+          +
+          +    private fun Radio.arming() = session.armingAt(now)
+          +
+          +    @Test
+          +    fun `tracking never stops on the arming memory`() {
+          +        val radio = so50Radio()
+          +        for (offset in 10_400L downTo -10_400L step 100) {
+          +            radio.tick(so50 + offset, so50Uplink - offset / 3)
+          +            assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +        }
+          +        assertEquals(listOf(1, 2, 3, 4, 5), radio.selected)
+          +        // Not even when it was chosen by hand
+          +        radio.slot = 0
+          +        radio.tick(so50, so50Uplink)
+          +        assertEquals(3, radio.slot)
+          +    }
+          +
+          +    @Test
+          +    fun `arming memory alone is not a memory to track with`() {
+          +        val radio = Radio(mapOf(0 to listOf(so50))).apply {
+          +            uplinks = mapOf(0 to listOf(so50Uplink))
+          +            names = mapOf(0 to listOf("SO-50 ARM"))
+          +        }
+          +        repeat(3) { radio.tick(so50, so50Uplink) }
+          +        assertEquals(ReporterStatus.NoMemory, radio.session.status)
+          +        assertTrue(radio.selected.isEmpty())
+          +    }
+          +
+          +    @Test
+          +    fun `operator is led through arming and back`() {
+          +        val radio = so50Radio()
+          +        fun tick() = radio.tick(so50 + 5_000, so50Uplink)
+          +        tick()
+          +        assertEquals(2, radio.slot)
+          +        assertEquals(ArmingState(ArmingStep.Ready, null), radio.arming())
+          +        radio.session.setArming(true)
+          +        assertEquals(ArmingStep.Selecting, radio.arming()?.step)
+          +        tick()
+          +        assertEquals(0, radio.slot)
+          +        assertEquals(ArmingState(ArmingStep.HoldPtt, null), radio.arming())
+          +        repeat(3) { tick() }
+          +        assertEquals(ReporterStatus.Arming, radio.session.status)
+          +        radio.isTransmitting = true
+          +        tick()
+          +        assertEquals(ArmingState(ArmingStep.Transmitting, 600), radio.arming())
+          +        tick()
+          +        assertEquals(ArmingStep.Transmitting, radio.arming()?.step)
+          +        tick()
+          +        assertEquals(ArmingState(ArmingStep.ReleasePtt, 598), radio.arming())
+          +        // Going back waits for the end of the transmission
+          +        radio.session.setArming(false)
+          +        tick()
+          +        assertEquals(0, radio.slot)
+          +        assertEquals(ReporterStatus.RadioBusy, radio.session.status)
+          +        radio.isTransmitting = false
+          +        tick()
+          +        assertEquals(2, radio.slot)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +        assertEquals(ArmingState(ArmingStep.Ready, 596), radio.arming())
+          +    }
+          +
+          +    @Test
+          +    fun `second press starts the timer again and other transmissions do not`() {
+          +        val radio = so50Radio()
+          +        fun press(seconds: Int) {
+          +            radio.isTransmitting = true
+          +            repeat(seconds) { radio.tick(so50, so50Uplink) }
+          +            radio.isTransmitting = false
+          +            radio.tick(so50, so50Uplink)
+          +        }
+          +        radio.tick(so50, so50Uplink)
+          +        press(5)
+          +        assertEquals(null, radio.arming()?.secondsLeft)
+          +        radio.session.setArming(true)
+          +        radio.tick(so50, so50Uplink)
+          +        press(1)
+          +        assertEquals(ArmingState(ArmingStep.Sent, 599), radio.arming())
+          +        repeat(10) { radio.tick(so50, so50Uplink) }
+          +        assertEquals(ArmingState(ArmingStep.Sent, 589), radio.arming())
+          +        press(3)
+          +        assertEquals(ArmingState(ArmingStep.Sent, 597), radio.arming())
+          +        radio.session.setArming(false)
+          +        radio.tick(so50, so50Uplink)
+          +        press(5)
+          +        assertEquals(ArmingState(ArmingStep.Ready, 590), radio.arming())
+          +        assertEquals(null, radio.session.armingAt(radio.now + 590_001)?.secondsLeft)
+          +    }
+          +
+          +    @Test
+          +    fun `arming memory with another uplink is refused`() {
+          +        val radio = so50Radio(armingUplink = so50)
+          +        radio.tick(so50, so50Uplink)
+          +        assertEquals(null, radio.arming())
+          +        radio.session.setArming(true)
+          +        repeat(3) { radio.tick(so50, so50Uplink) }
+          +        assertEquals(3, radio.slot)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +    }
+          +
+          +    @Test
+          +    fun `talk around on the arming memory is a warning and starts no timer`() {
+          +        val radio = so50Radio()
+          +        radio.tick(so50, so50Uplink)
+          +        radio.session.setArming(true)
+          +        radio.isTalkAround = true
+          +        radio.tick(so50, so50Uplink)
+          +        radio.isTransmitting = true
+          +        radio.tick(so50, so50Uplink)
+          +        assertEquals(ReporterStatus.Mismatch, radio.session.status)
+          +        assertEquals(ArmingState(ArmingStep.WrongUplink, null), radio.arming())
+          +    }
+          +
+          +    @Test
+          +    fun `another satellite, a new connection or the radio's own zone ends arming`() {
+          +        val radio = so50Radio()
+          +        radio.zones = radio.zones + (1 to iss)
+          +        fun arm() {
+          +            radio.zone = 0
+          +            repeat(2) { radio.tick(so50, so50Uplink) }
+          +            radio.session.setArming(true)
+          +            radio.tick(so50, so50Uplink)
+          +            assertEquals(0, radio.slot)
+          +        }
+          +        arm()
+          +        radio.tick(437_800_000L, 145_990_000L)
+          +        radio.tick(so50, so50Uplink)
+          +        assertEquals(3, radio.slot)
+          +        arm()
+          +        radio.isTransmitting = true
+          +        radio.tick(so50, so50Uplink)
+          +        radio.isTransmitting = false
+          +        radio.session.reset()
+          +        assertEquals(null, radio.arming()?.step)
+          +        assertTrue(radio.arming()?.secondsLeft != null)
+          +        repeat(2) { radio.tick(so50, so50Uplink) }
+          +        assertEquals(3, radio.slot)
+          +        arm()
+          +        radio.zone = 1
+          +        repeat(3) { radio.tick(so50, so50Uplink) }
+          +        assertEquals(1, radio.zone)
+          +        assertEquals(null, radio.arming()?.step)
+          +    }
+          +
+          +    @Test
+          +    fun `arming memory is stored with its own tone and then offered`() {
+          +        val radio = Radio(mapOf(0 to listOf(so50))).apply { uplinks = mapOf(0 to listOf(so50Uplink)) }
+          +        radio.tick(so50, so50Uplink)
+          +        assertEquals(null, radio.arming())
+          +        radio.session.createMemories(0, listOf(RadioMemory("SO-50 ARM", so50, so50Uplink, 74.4, RadioPower.High)))
+          +        repeat(2) { radio.tick(so50, so50Uplink) }
+          +        assertEquals(744, radio.stored.single().takeLast(2).let { it[0] + it[1] * 256 })
+          +        assertEquals(ArmingState(ArmingStep.Ready, null), radio.arming())
+          +        assertEquals(0, radio.slot)
+          +        assertEquals(ReporterStatus.Tuned, radio.session.status)
+          +    }
+           }
+          diff --git a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/MemoryPlanTest.kt b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/MemoryPlanTest.kt
+          index ede16d39..5f613ee4 100644
+          --- a/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/MemoryPlanTest.kt
+          +++ b/core/domain/src/test/java/com/rtbishop/look4sat/core/domain/MemoryPlanTest.kt
+          @@ -20,8 +20,10 @@ package com.rtbishop.look4sat.core.domain
+           import com.rtbishop.look4sat.core.domain.model.SatRadio
+           import com.rtbishop.look4sat.core.domain.model.StoredMemory
+           import com.rtbishop.look4sat.core.domain.predict.PlannedMemory
+          +import com.rtbishop.look4sat.core.domain.predict.armingTone
+           import com.rtbishop.look4sat.core.domain.predict.canCompareUplinks
+           import com.rtbishop.look4sat.core.domain.predict.canPlanMemories
+          +import com.rtbishop.look4sat.core.domain.predict.isArmingMemory
+           import com.rtbishop.look4sat.core.domain.predict.isCoveredBy
+           import com.rtbishop.look4sat.core.domain.predict.memoryPrefix
+           import com.rtbishop.look4sat.core.domain.predict.needsUplinkSteps
+          @@ -48,7 +50,7 @@ class MemoryPlanTest {
+               @Test
+               fun `UHF downlink gets five memories from high to low`() {
+                   val expected = listOf(436_805_000L, 436_800_000L, 436_795_000L, 436_790_000L, 436_785_000L)
+          -        val plan = repeater.planMemories("SO-50")
+          +        val plan = repeater.planMemories("SO-50").filter { it.armingToneHz == null }
+                   assertEquals(expected, plan.map { it.receiveHz })
+                   val names = listOf("SO-50 AOS", "SO-50 Approach", "SO-50 Overhead", "SO-50 Depart", "SO-50 LOS")
+                   assertEquals(names, plan.map { it.name })
+          @@ -56,13 +58,43 @@ class MemoryPlanTest {
+           
+               @Test
+               fun `labels are shortened together when the satellite name is long`() {
+          -        fun names(prefix: String) = repeater.planMemories(prefix).map { it.name }
+          +        val other = repeater.copy(catnum = 61781)
+          +        fun names(prefix: String) = other.planMemories(prefix).map { it.name }
+                   assertEquals("TEVEL21 Overhead", names("TEVEL21")[2])
+                   val short = listOf("TEVEL2-1 AOS", "TEVEL2-1 App", "TEVEL2-1 Ovhd", "TEVEL2-1 Dep", "TEVEL2-1 LOS")
+                   assertEquals(short, names("TEVEL2-1"))
+                   assertTrue(names(memoryPrefix("A VERY LONG SATELLITE")).all { it.length <= 16 })
+               }
+           
+          +    @Test
+          +    fun `SO-50 alone gets an arming memory with its own tone`() {
+          +        val arming = PlannedMemory("SO-50 ARM", 436_795_000L, 145_850_000L, 74.4)
+          +        assertEquals(6, repeater.planMemories("SO-50").size)
+          +        assertEquals(arming, repeater.planMemories("SO-50").last())
+          +        assertEquals(67.0, repeater.suggestedTone())
+          +        assertTrue(repeater.planMemories(memoryPrefix("A VERY LONG SATELLITE")).all { it.name.length <= 16 })
+          +        for (other in listOf(repeater.copy(catnum = 25544), repeater.copy(uplinkLow = 145_990_000L), repeater.copy(uplinkLow = null))) {
+          +            assertEquals(null, other.armingTone())
+          +            assertTrue(other.planMemories("X").none { it.armingToneHz != null })
+          +        }
+          +    }
+          +
+          +    @Test
+          +    fun `arming and normal memories do not stand in for each other`() {
+          +        val plan = repeater.planMemories("SO-50")
+          +        val overhead = StoredMemory(436_795_000L, 145_850_000L)
+          +        fun missing(vararg existing: StoredMemory) = plan.filterNot { it.isCoveredBy(existing.toList()) }.map { it.name }
+          +        assertTrue("SO-50 ARM" in missing(overhead) && "SO-50 Overhead" !in missing(overhead))
+          +        val arming = overhead.copy(isArming = true)
+          +        assertTrue("SO-50 ARM" !in missing(arming) && "SO-50 Overhead" in missing(arming))
+          +    }
+          +
+          +    @Test
+          +    fun `arming memories are recognised by name`() {
+          +        listOf("SO-50 ARM", "SO-50 Arm", "X ARM ").forEach { assertTrue(it, isArmingMemory(it)) }
+          +        listOf("SO-50 AOS", "ALARM", "ARM", "ARM SO-50", "").forEach { assertFalse(it, isArmingMemory(it)) }
+          +    }
+          +
+               @Test
+               fun `VHF downlink gets one memory`() {
+                   val voice = SatRadio(uuid = "2", downlinkLow = 145_800_000L, downlinkMode = "FM", uplinkLow = 144_490_000L)
+          PATCH_END
+          git apply --verbose /tmp/part15.patch
 
       - name: Build APK
         run: |
